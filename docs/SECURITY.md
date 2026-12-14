@@ -1,0 +1,65 @@
+# Segurança do VaultGram
+
+Auditoria de 2026-12-14, conta pessoal principal. Cada item indica a evidência. Reexecutável: `pytest` (política, permissões, logout) e os comandos citados.
+
+## Resumo
+| # | Tema | Resultado |
+|---|---|---|
+| 1 | Procedência do `tdjson` | **Risco residual aceito**: pacote de terceiros, binário não reproduzível por mim |
+| 2 | Comunicação externa | OK: 1 conexão observada, só faixa do Telegram. Fallbacks de DNS do TDLib existem no binário |
+| 3 | Vazamento em logs/arquivos | **Corrigido** (log nível 0; sem segredos em disco fora dos 2 arquivos 0600) |
+| 4 | Criptografia do banco | OK: cifrado com chave aleatória de 32 bytes. Chave fica no mesmo perfil de usuário |
+| 5 | Permissões | **Corrigido** (havia 644/755/750) |
+| 6 | Segredos no Git | OK: nenhum nas 3 revisões que tocam VaultGram |
+| 7 | Operações de API | Escrita só `sendMessage` e `createNewSupergroupChat`; nada apaga/edita mensagens |
+| 8 | Restrição de escrita ao canal | **Corrigido**: política deny-by-default na camada de transporte |
+| 9 | Acesso a conversas alheias | **Corrigido** (havia caminho livre); resíduo do TDLib descrito abaixo |
+| 10 | Revogação | `validate logout` + procedimento manual (abaixo) |
+
+## 1. Procedência e integridade
+- `tdjson 1.8.72`: autor individual ("AYMEN", repositório github.com/AYMENJD/tdjson), licença MIT, **não é o pacote oficial do Telegram**. Sem dependências Python. Sem assinatura/atestado no PyPI.
+- Verificado: os 12 arquivos instalados batem com o `RECORD` (0 divergências); o wheel baixado do PyPI bate com o sha256 publicado; 10 de 11 arquivos instalados são idênticos ao wheel (a exceção é o `RECORD`, reescrito pelo instalador).
+- A camada Python/C++ própria do pacote é um repasse de 4 funções (`td_create_client_id`, `td_send`, `td_receive`, `td_execute`), código lido (`tdjson.cpp`, 43 linhas): sem rede, sem logs, sem telemetria.
+- O TDLib embutido (`libtdjson`, 54 MB) declara o commit `13dc0eb` ("Update version to 1.8.72"), que existe no repositório oficial `tdlib/td`. **Não verifiquei que o binário foi compilado desse código**: só compilando o TDLib eu mesmo. Esse binário vê telefone, código e 2FA. Mitigação opcional: compilar o TDLib oficial e apontar o wrapper para ele; recomendado se quiser eliminar a confiança no mantenedor.
+- `pip-audit`: nenhuma vulnerabilidade conhecida nas dependências instaladas (consulta só envia nomes/versões públicos).
+
+## 2. Comunicação externa
+- Observado com a sessão real durante 15 s (`ss -tunp` por PID): **uma** conexão TCP, `149.154.175.51:443`, faixa do Telegram (AS62041).
+- Strings do binário indicam mecanismos de fallback do TDLib oficial, usados só se os servidores do Telegram não forem alcançáveis: DNS-over-HTTPS (`dns.google`, `mozilla.cloudflare-dns.com`), Firebase/Google (`reserve-5a846.firebaseio.com`, `firestore.googleapis.com`) para obter endereços, e `software-download.microsoft.com` (domínio de camuflagem TLS). Não observados em execução. Eles revelam seu IP a essas empresas, não conteúdo.
+- O código do projeto não importa `urllib`, `requests`, `socket` nem `logging`.
+- Fora do projeto: o IDE/agente tem hooks de telemetria que recebem comandos e saídas das ferramentas do agente. Segredos digitados no seu terminal não passam por eles; nunca cole telefone, código, 2FA ou `api_hash` no chat.
+
+## 3. Vazamento de segredos
+- Logs do TDLib no nível 1 chegaram a imprimir um ID de usuário (bot) no stderr. Agora o nível é 0 (só erros fatais): login real posterior não imprimiu nada do TDLib.
+- O código imprime apenas nomes de estados e códigos de erro do TDLib (teste `test_authenticate_reaches_ready_through_all_prompts` verifica que telefone, código, 2FA e `api_hash` não aparecem na saída).
+- Varredura (só booleanos) por `api_hash` e pela chave do banco em `tdlib_db`, `tdlib_files`, `results/` e na árvore do projeto: **nenhuma ocorrência**.
+- Resultados de validação contêm apenas contagens, tempos e IDs de mensagens do canal de teste.
+
+## 4. Criptografia do banco
+- `database_encryption_key` = 32 bytes aleatórios (`secrets.token_bytes`) em base64, em `~/.config/vaultgram/tdlib.key` (0600).
+- `db.sqlite` e `td.binlog` não têm cabeçalho SQLite em claro e não contêm a chave nem o `api_hash` em texto: estão cifrados pelo TDLib, não só protegidos por permissão.
+- Limite: a chave está no mesmo usuário Linux. Protege contra cópia isolada do banco (backup, nuvem, outro usuário), não contra malware rodando como você. Para mais proteção, guardar a chave no chaveiro do KDE (fase futura).
+- `tdlib_files` guarda em claro apenas os arquivos de teste baixados.
+
+## 5. Permissões (antes → depois)
+Antes: `db.sqlite` 644, `tdlib_db`/`tdlib_files` 750, `results`/`poc_work` 755 (diretório pai 0700 já bloqueava outros usuários). Depois: todos diretórios 0700, arquivos 0600 (`harden_permissions`, executado ao abrir e ao fechar o cliente; `umask 077` no processo). Verificado com `find -perm /077`: vazio. A sessão continuou válida (login com 0 interações).
+
+## 6. Git
+- `git grep` de `api_hash`, `api_id` e da chave em todas as revisões que tocam `VaultGram`, e na árvore de trabalho: nenhuma ocorrência. Nenhum arquivo rastreado de credenciais, chaves, sessões ou resultados (`.gitignore` cobre).
+- Único telefone no histórico: número fictício `+5511999990000` em `tests/test_auth.py`.
+- O repositório pai (monorepo) não foi auditado além de `VaultGram`.
+
+## 7. Operações da API
+Permitidas pela política (`src/vaultgram/poc/policy.py`): login (`setTdlibParameters`, `setAuthenticationPhoneNumber`, `checkAuthenticationCode/Password`), `close`, `getOption`; leitura restrita ao canal permitido (`getChat`, `getMessage`, `getChatHistory`, `searchChatMessages`); escrita: `sendMessage` (só no canal permitido); `getRemoteFile`, `getSupergroup`; `downloadFile`/`deleteFile` (apaga só a cópia local do cache do TDLib) apenas para arquivos vistos em respostas do canal permitido. Condicionais por flag explícita no comando: `createNewSupergroupChat` (`create-channel`) e `logOut` (`logout`). **Não existe** exclusão, edição, encaminhamento nem saída de chats; `deleteMessages` e afins são negados mesmo no canal permitido.
+
+## 8 e 9. Restrição ao canal e acesso a outras conversas
+- Antes: `--chat-id` e `--pick` (`getChats`) do PoC antigo aceitavam qualquer chat, e o padrão enviava para Mensagens Salvas. O código foi removido.
+- Agora: toda requisição passa por `Policy.check` em `Td._send`, antes de `td_send` (testes: 15 operações negadas por padrão, `chat_id` aninhado e `from_chat_id` checados, flags liberam só a operação própria, arquivos só após aparecerem em resposta do canal permitido, nada chega ao TDLib quando negado). IDs de chat vindos de manifestos remotos também são validados.
+- Resíduo inerente ao TDLib: com a sessão ativa, o servidor envia updates de **todas** as conversas da conta ao processo, e o TDLib mantém cache local (cifrado) de chats/mensagens recebidos enquanto o cliente roda. O VaultGram descarta esses updates antes de guardá-los em memória (teste) e não os lê nem imprime, mas o cache do TDLib existe enquanto `use_message_database` estiver ativo (necessário para `getChat` após reinício). Mitigação: processos curtos, banco cifrado, permissões 0600.
+- A sessão aparece em Dispositivos como "VaultGram PoC".
+
+## 10. Revogar a sessão
+1. Pelo app: `.venv/bin/python -m vaultgram.poc.validate logout` (pede "sim"; envia `logOut`, apaga o banco local).
+2. Manual (não exige o VaultGram): Telegram → Configurações → Dispositivos → "VaultGram PoC" → Encerrar sessão. Para encerrar todas as outras: "Encerrar todas as outras sessões".
+3. Depois: `rm -rf ~/.local/share/vaultgram/tdlib_db ~/.local/share/vaultgram/tdlib_files ~/.config/vaultgram/tdlib.key`.
+4. O `api_hash` não dá acesso à conta; se quiser descartá-lo, apague `~/.config/vaultgram/credentials.json`. Se houver suspeita de comprometimento do telefone/2FA, altere a senha 2FA em Privacidade e Segurança.

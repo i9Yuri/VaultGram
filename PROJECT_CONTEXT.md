@@ -14,6 +14,9 @@ App desktop pessoal (Nobara/KDE, uso local e privado) que usa a conta Telegram d
 | Login real, persistência de sessão, upload/confirmação, IDs temp/final, download por `(chat,msg)` e por `remote_id`, busca por legenda, manifesto no canal, multi-volume real, benchmark 100 MiB | **NÃO executado.** Script `validate.py` escrito, ainda não rodado contra o Telegram: pode ter bugs só visíveis com a rede |
 Resultados reais serão gravados em `~/.local/share/vaultgram/results/*.json` (sanitizados) e copiados para a seção "Resultados reais" abaixo.
 
+## Auditoria de segurança (2026-12-14)
+Detalhes e evidências em `docs/SECURITY.md`. Resumo: sessão real ativa (3 interações, depois 0); banco TDLib cifrado; conexão só ao Telegram; nenhum segredo no Git. Corrigido: permissões frouxas (agora 0700/0600 + umask 077), log do TDLib nível 0, descarte de updates de outros chats, remoção do PoC antigo que aceitava qualquer chat, `Policy` no transporte (escrita só no canal permitido; sem apagar/editar). Novo: `validate logout`. Risco residual aceito: `tdjson` é pacote de terceiros (binário não reproduzido); alternativa: compilar o TDLib oficial. Contrato para o próximo agente: toda nova operação do TDLib exige entrada explícita em `policy.py` e teste.
+
 ## Bug de autenticação corrigido (2026-12-14)
 - Sintoma: `validate login` travava sem saída. Causa raiz: o TDLib não emite nenhum evento (nem `authorizationStateWaitTdlibParameters`) até receber a 1ª requisição; `authenticate()` esperava esse estado antes de enviar algo. Reproduzido com `tdjson` real (receive sem enviar → `None`; após `getOption` → estados chegam).
 - Defeito irmão: erros de requisições de login (`PHONE_CODE_INVALID`, `API_ID_INVALID`...) eram descartados em silêncio. Agora são exibidos (só código e mensagem do TDLib) e códigos/senha errados pedem de novo.
@@ -41,7 +44,7 @@ _(vazio: aguardando a execução acima)_
 - Isolamento do Git (NÃO executado, aguarda sua autorização). Opção recomendada: `git subtree split --prefix=VaultGram -b vaultgram-only` no monorepo e depois `git clone --branch vaultgram-only ../ ~/Desktop/Yuri/Projects/VaultGram-repo`: preserva o histórico e não altera o pai. Alternativa: `git init` dentro de `VaultGram` + `git rm -r --cached VaultGram` no pai (altera o pai; evitar sem backup).
 
 ## Decisões
-- `tdjson` direto, sem `python-telegram`. Chat de teste padrão = Mensagens Salvas (não lista chats).
+- `tdjson` direto, sem `python-telegram`. Chat de teste = canal privado dedicado; `Policy` deny-by-default no transporte.
 - Referência persistente = `(chat_id, message_id)` final; ID temporário nunca é salvo. Legenda imutável `VG1 {...}` por volume; renomear/mover só altera o catálogo.
 - Catálogo remoto = snapshot + journal + manifestos em chat dedicado.
 - Repo git é o monorepo `../`; `AGENTS.md` local substituiu o symlink do global (o global segue valendo).

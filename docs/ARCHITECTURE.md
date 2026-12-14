@@ -114,6 +114,6 @@ Hashes por volume permitem validar sem baixar o resto; SHA-256 total valida a re
 
 ## 7. Decisões e riscos
 - Divisão em volumes por cópia temporária de `volume_size` (sem compressão) em disco local; para economizar espaço, um volume por vez (upload→apagar cópia).
-- Chat de teste por padrão = Mensagens Salvas (sem listar chats); `--chat-id` direto; `--pick` lista 30 títulos só sob pedido.
+- Chat de teste = canal privado dedicado (`~/.config/vaultgram/test_chat.json`); sem listagem de chats. Escrita restrita por `Policy` (ver `docs/SECURITY.md`).
 - Risco: o Telegram pode aplicar FLOOD_WAIT e limites de velocidade; tratar como `FloodWait` com backoff, sem tentar contornar.
 - Risco: apagar o catálogo no Telegram é irrecuperável; a lixeira local não apaga mensagens até esvaziamento explícito.

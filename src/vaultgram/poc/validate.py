@@ -31,7 +31,16 @@ from vaultgram.poc.events import (
     send_outcome,
 )
 from vaultgram.poc.metrics import analyze_progress, memory_mib
-from vaultgram.poc.tdlib_poc import CONFIG_DIR, DATA_DIR, Td, authenticate, load_credentials
+from vaultgram.poc.policy import Policy
+from vaultgram.poc.tdlib_poc import (
+    CONFIG_DIR,
+    DATA_DIR,
+    Td,
+    authenticate,
+    harden_permissions,
+    load_credentials,
+    logout,
+)
 from vaultgram.poc.volumes import (
     IntegrityError,
     Volume,
@@ -95,10 +104,17 @@ class Report:
             return None
 
 
-def open_td() -> tuple[Td, int]:
+def open_td(policy: Policy | None = None) -> tuple[Td, int]:
+    """Abre o cliente restrito ao canal de teste (e só a ele), salvo política explícita."""
     secure_dirs()
+    harden_permissions([CONFIG_DIR, DATA_DIR])
     api_id, api_hash = load_credentials()
-    td = Td()
+    if policy is None:
+        policy = Policy()
+        if TEST_CHAT.exists():
+            policy.allow_chat(json.loads(TEST_CHAT.read_text())["chat_id"])
+    td = Td(policy=policy)
+    td.harden_paths = [CONFIG_DIR, DATA_DIR]
     return td, authenticate(td, api_id, api_hash)
 
 
@@ -265,7 +281,7 @@ def cmd_create_channel() -> None:
     print("Vou criar UM canal privado novo chamado 'VaultGram Test' na sua conta.")
     if input("Digite 'sim' para autorizar: ").strip().lower() != "sim":
         sys.exit("Cancelado.")
-    td, _ = open_td()
+    td, _ = open_td(Policy(allow_create_channel=True))
     chat = td.call(
         {
             "@type": "createNewSupergroupChat",
@@ -279,6 +295,14 @@ def cmd_create_channel() -> None:
         json.dump({"chat_id": chat["id"]}, f)
     print("Canal criado e registrado.")
     td.close()
+
+
+def cmd_logout() -> None:
+    print("Isto REVOGA a sessão do VaultGram no Telegram e apaga o banco local de sessão.")
+    if input("Digite 'sim' para confirmar: ").strip().lower() != "sim":
+        sys.exit("Cancelado.")
+    td, _ = open_td(Policy(allow_logout=True))
+    print("sessão revogada" if logout(td) else "logout sem confirmação: encerre em Dispositivos")
 
 
 def cmd_validate() -> None:
@@ -529,6 +553,7 @@ def cmd_bench_dl() -> None:
 COMMANDS = {
     "setup": cmd_setup,
     "login": cmd_login,
+    "logout": cmd_logout,
     "create-channel": cmd_create_channel,
     "validate": cmd_validate,
     "phase-b": cmd_phase_b,

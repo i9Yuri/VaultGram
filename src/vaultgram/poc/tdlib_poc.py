@@ -1,14 +1,11 @@
-"""PoC da Fase 1: login, chat de teste, upload, download e comparação SHA-256.
+"""Cliente TDLib mínimo e autenticação. Execução: `python -m vaultgram.poc.validate`.
 
-Uso:  python -m vaultgram.poc.tdlib_poc [--chat-id ID | --pick] [--size-mib N]
-Sem flags de chat usa "Mensagens Salvas" (nenhum outro chat é lido).
 Credenciais: VAULTGRAM_API_ID / VAULTGRAM_API_HASH ou ~/.config/vaultgram/credentials.json.
-Nada sensível (telefone, código, senha, hash) é impresso.
+Nada sensível (telefone, código, senha, hash) é impresso. Toda requisição passa por `Policy`.
 """
 
 from __future__ import annotations
 
-import argparse
 import base64
 import getpass
 import json
@@ -16,13 +13,11 @@ import os
 import secrets
 import sys
 import time
-import uuid
 from pathlib import Path
 
 import tdjson
 
-from vaultgram.poc.events import build_caption, document_ref, parse_caption, send_outcome
-from vaultgram.poc.volumes import sha256_file
+from vaultgram.poc.policy import Policy
 
 CONFIG_DIR = Path.home() / ".config" / "vaultgram"
 DATA_DIR = Path.home() / ".local" / "share" / "vaultgram"
@@ -52,13 +47,37 @@ def db_key() -> str:
     return path.read_text().strip()
 
 
+KEEP_UPDATES = {
+    "updateAuthorizationState",
+    "updateConnectionState",
+    "updateFile",
+    "updateMessageSendSucceeded",
+    "updateMessageSendFailed",
+}
+
+
+def harden_permissions(paths: list[Path]) -> None:
+    """Diretórios 0700 e arquivos 0600, recursivamente (sem seguir symlinks)."""
+    for root in paths:
+        if not root.exists():
+            continue
+        for p in [root, *root.rglob("*")]:
+            if p.is_symlink():
+                continue
+            p.chmod(0o700 if p.is_dir() else 0o600)
+
+
 class Td:
     """Cliente TDLib síncrono mínimo sobre a interface JSON."""
 
-    def __init__(self, backend=tdjson) -> None:
+    def __init__(self, backend=tdjson, policy: Policy | None = None) -> None:
+        os.umask(0o077)  # tudo que o TDLib criar nasce sem acesso para grupo/outros
+        self.policy = policy or Policy()
+        self.harden_paths: list[Path] = []
         self._td = backend
+        # Nível 0 = só erros fatais: o nível 1 já chegou a registrar IDs de usuários no stderr.
         self._td.td_execute(
-            json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 1}).encode()
+            json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 0}).encode()
         )
         self.cid = self._td.td_create_client_id()
         self._n = 0
@@ -70,6 +89,7 @@ class Td:
         self._send({"@type": "getOption", "name": "version"})
 
     def _send(self, req: dict) -> str:
+        self.policy.check(req)
         self._n += 1
         extra = str(self._n)
         self._td.td_send(self.cid, json.dumps({**req, "@extra": extra}).encode())
@@ -89,6 +109,7 @@ class Td:
             if msg.get("@extra") == extra:
                 if msg["@type"] == "error":
                     raise RuntimeError(f"{req['@type']}: {msg['code']} {msg['message']}")
+                self.policy.harvest(msg)
                 return msg
             self._on_update(msg)
         raise TimeoutError(req["@type"])
@@ -112,6 +133,9 @@ class Td:
             )
 
     def _on_update(self, msg: dict) -> None:
+        # O TDLib entrega updates de TODAS as conversas da conta; só guardamos os necessários.
+        if msg["@type"].startswith("update") and msg["@type"] not in KEEP_UPDATES:
+            return
         self._track(msg)
         self.updates.append(msg)
 
@@ -146,6 +170,7 @@ class Td:
             )
         except TimeoutError:
             pass
+        harden_permissions(self.harden_paths)
 
 
 class AuthError(Exception):
@@ -257,118 +282,19 @@ def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0
         handle(last)
 
 
-def choose_chat(td: Td, args: argparse.Namespace) -> int:
-    if args.chat_id:
-        return td.call({"@type": "getChat", "chat_id": args.chat_id})["id"]
-    if args.pick:  # lista só quando pedido explicitamente; limite pequeno
-        td.call({"@type": "loadChats", "chat_list": {"@type": "chatListMain"}, "limit": 30})
-        ids = td.call({"@type": "getChats", "chat_list": {"@type": "chatListMain"}, "limit": 30})[
-            "chat_ids"
-        ]
-        titles = [td.call({"@type": "getChat", "chat_id": i})["title"] for i in ids]
-        for n, t in enumerate(titles):
-            print(f"[{n}] {t}")
-        return ids[int(input("Número do chat de teste: "))]
-    me = td.call({"@type": "getMe"})["id"]
-    return td.call({"@type": "createPrivateChat", "user_id": me, "force": True})["id"]
-
-
-def upload(td: Td, chat_id: int, path: Path, digest: str) -> tuple[int, int, dict]:
-    token = uuid.uuid4().hex
-    sent = td.call(
-        {
-            "@type": "sendMessage",
-            "chat_id": chat_id,
-            "input_message_content": {
-                "@type": "inputMessageDocument",
-                "document": {"@type": "inputFileLocal", "path": str(path)},
-                "disable_content_type_detection": True,
-                "caption": {"@type": "formattedText", "text": build_caption(token, 0, 1, digest)},
-            },
-        }
-    )
-    pending_id = sent["id"]
-    state = sent.get("sending_state", {}).get("@type")
-    print(f"pendente: id temporário={pending_id} sending_state={state}")
-    kind, value = td.pump_until(lambda m: send_outcome(m, pending_id), timeout=1800)
-    if kind != "ok":
-        raise RuntimeError(f"upload falhou: {value}")
-    msg = td.call({"@type": "getMessage", "chat_id": chat_id, "message_id": value})
-    ref = document_ref(msg)
-    print(f"concluído: id final={value} ref={ref}")
-    return value, pending_id, ref
-
-
-def download(td: Td, ref: dict, dest: Path) -> None:
-    msg = td.call(
-        {"@type": "getMessage", "chat_id": ref["chat_id"], "message_id": ref["message_id"]}
-    )
-    file_id = msg["content"]["document"]["document"]["id"]
-    f = td.call(
-        {
-            "@type": "downloadFile",
-            "file_id": file_id,
-            "priority": 32,
-            "offset": 0,
-            "limit": 0,
-            "synchronous": True,
-        },
-        timeout=1800,
-    )
-    dest.write_bytes(Path(f["local"]["path"]).read_bytes())
-
-
-def recover_by_search(td: Td, chat_id: int, token: str) -> int | None:
-    """Reencontra a mensagem só pelo catálogo remoto (busca por legenda), sem usar IDs locais."""
-    res = td.call(
-        {
-            "@type": "searchChatMessages",
-            "chat_id": chat_id,
-            "query": token,
-            "limit": 5,
-            "filter": {"@type": "searchMessagesFilterDocument"},
-        }
-    )
-    for m in res.get("messages", []):
-        cap = parse_caption(m["content"].get("caption", {}).get("text", ""))
-        if cap and cap["u"] == token:
-            return m["id"]
-    return None
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--chat-id", type=int)
-    ap.add_argument("--pick", action="store_true")
-    ap.add_argument("--size-mib", type=int, default=3)
-    args = ap.parse_args()
-    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    api_id, api_hash = load_credentials()
-    td = Td()
-    authenticate(td, api_id, api_hash)
-    print("autenticado")
-    chat_id = choose_chat(td, args)
-    work = DATA_DIR / "poc_work"
-    work.mkdir(exist_ok=True)
-    src = work / "poc_src.bin"
-    src.write_bytes(secrets.token_bytes(args.size_mib << 20))
-    digest = sha256_file(src)
-    msg_id, _, ref = upload(td, chat_id, src, digest)
-    dst = work / "poc_dst.bin"
-    download(td, ref, dst)
-    ok = sha256_file(dst) == digest
-    cap = parse_caption(
-        td.call({"@type": "getMessage", "chat_id": chat_id, "message_id": msg_id})["content"]
-        .get("caption", {})
-        .get("text", "")
-    )
-    found = recover_by_search(td, chat_id, cap["u"]) if cap else None
-    print(f"SHA-256 igual: {ok} | recuperação por busca: {found == msg_id}")
-    src.unlink(missing_ok=True)
-    dst.unlink(missing_ok=True)
-    td.close()
-    sys.exit(0 if ok and found == msg_id else 1)
-
-
-if __name__ == "__main__":
-    main()
+def logout(td: Td, timeout: float = 60.0) -> bool:
+    """Revoga a sessão no servidor e apaga o banco local. Exige Policy(allow_logout=True)."""
+    td._send({"@type": "logOut"})
+    try:
+        td.pump_until(
+            lambda m: (
+                True
+                if m["@type"] == "updateAuthorizationState"
+                and m["authorization_state"]["@type"] == "authorizationStateClosed"
+                else None
+            ),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        return False
+    return True

@@ -61,6 +61,10 @@ class FakeTdjson:
             self.q.append(_auth("authorizationStateReady"))
         elif kind == "getOption":
             self._ok(extra)
+        elif kind == "logOut":
+            self._ok(extra)
+            self.q.append(_auth("authorizationStateLoggingOut"))
+            self.q.append(_auth("authorizationStateClosed"))
 
     def td_receive(self, timeout):
         return json.dumps(self.q.pop(0)).encode() if self.q else None

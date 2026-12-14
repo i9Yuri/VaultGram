@@ -55,24 +55,28 @@ def db_key() -> str:
 class Td:
     """Cliente TDLib síncrono mínimo sobre a interface JSON."""
 
-    def __init__(self) -> None:
-        tdjson.td_execute(
+    def __init__(self, backend=tdjson) -> None:
+        self._td = backend
+        self._td.td_execute(
             json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 1}).encode()
         )
-        self.cid = tdjson.td_create_client_id()
+        self.cid = self._td.td_create_client_id()
         self._n = 0
+        self.conn_state = "desconhecido"
         self.updates: list[dict] = []
         self.files: dict[int, dict] = {}
         self.file_events: list[dict] = []
+        # O TDLib fica mudo (nem authorizationStateWaitTdlibParameters) até a 1ª requisição.
+        self._send({"@type": "getOption", "name": "version"})
 
     def _send(self, req: dict) -> str:
         self._n += 1
         extra = str(self._n)
-        tdjson.td_send(self.cid, json.dumps({**req, "@extra": extra}).encode())
+        self._td.td_send(self.cid, json.dumps({**req, "@extra": extra}).encode())
         return extra
 
     def _recv(self, timeout: float = 1.0) -> dict | None:
-        raw = tdjson.td_receive(timeout)
+        raw = self._td.td_receive(timeout)
         return json.loads(raw) if raw else None
 
     def call(self, req: dict, timeout: float = TIMEOUT) -> dict:
@@ -90,6 +94,8 @@ class Td:
         raise TimeoutError(req["@type"])
 
     def _track(self, msg: dict) -> None:
+        if msg["@type"] == "updateConnectionState":
+            self.conn_state = msg["state"]["@type"]
         if msg["@type"] == "updateFile":
             f = msg["file"]
             self.files[f["id"]] = f
@@ -142,19 +148,33 @@ class Td:
             pass
 
 
-def authenticate(td: Td, api_id: int, api_hash: str) -> int:
-    """Autentica e devolve quantas interações (telefone/código/senha) foram necessárias."""
+class AuthError(Exception):
+    pass
+
+
+RETRYABLE = {"PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PASSWORD_HASH_INVALID"}
+
+
+def log(text: str) -> None:
+    print(f"[auth] {text}", flush=True)
+
+
+def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0) -> int:
+    """Autentica e devolve quantas interações (telefone/código/senha) foram necessárias.
+
+    Só imprime nomes de estados e códigos de erro do TDLib, nunca dados digitados.
+    """
     prompts = 0
+    auth_extras: set[str] = set()
+    last = "nenhum"
 
-    def state(msg):
-        if msg["@type"] == "updateAuthorizationState":
-            return msg["authorization_state"]["@type"]
-        return None
+    def send(req: dict) -> None:
+        auth_extras.add(td._send(req))
 
-    while True:
-        st = td.pump_until(state, timeout=300)
+    def handle(st: str) -> None:
+        nonlocal prompts
         if st == "authorizationStateWaitTdlibParameters":
-            td._send(
+            send(
                 {
                     "@type": "setTdlibParameters",
                     "use_test_dc": False,
@@ -174,7 +194,7 @@ def authenticate(td: Td, api_id: int, api_hash: str) -> int:
             )
         elif st == "authorizationStateWaitPhoneNumber":
             prompts += 1
-            td._send(
+            send(
                 {
                     "@type": "setAuthenticationPhoneNumber",
                     "phone_number": input("Telefone (+55...): ").strip(),
@@ -182,7 +202,7 @@ def authenticate(td: Td, api_id: int, api_hash: str) -> int:
             )
         elif st == "authorizationStateWaitCode":
             prompts += 1
-            td._send(
+            send(
                 {
                     "@type": "checkAuthenticationCode",
                     "code": getpass.getpass("Código recebido: ").strip(),
@@ -190,15 +210,51 @@ def authenticate(td: Td, api_id: int, api_hash: str) -> int:
             )
         elif st == "authorizationStateWaitPassword":
             prompts += 1
-            td._send(
+            send(
                 {"@type": "checkAuthenticationPassword", "password": getpass.getpass("Senha 2FA: ")}
             )
-        elif st == "authorizationStateReady":
-            return prompts
         elif st in ("authorizationStateClosed", "authorizationStateLoggingOut"):
-            sys.exit(f"Sessão encerrada ({st}).")
-        elif st != "authorizationStateWaitOtherDeviceConfirmation":
-            sys.exit(f"Estado de autenticação não suportado no PoC: {st}")
+            raise AuthError(f"Sessão encerrada ({st}).")
+        elif st not in (
+            "authorizationStateReady",
+            "authorizationStateWaitOtherDeviceConfirmation",
+        ):
+            raise AuthError(f"Estado de autenticação não suportado no PoC: {st}")
+
+    def event(msg):
+        t = msg["@type"]
+        if t == "updateAuthorizationState":
+            return ("state", msg["authorization_state"]["@type"])
+        if t == "error" and msg.get("@extra") in auth_extras:
+            return ("error", msg["code"], msg["message"])
+        if t == "updateConnectionState":
+            log(f"conexão: {msg['state']['@type']}")
+        return None
+
+    log("iniciando TDLib...")
+    while True:
+        try:
+            ev = td.pump_until(event, timeout=state_timeout)
+        except TimeoutError:
+            raise AuthError(
+                f"TDLib sem resposta por {state_timeout:.0f}s. Último estado de autorização: "
+                f"{last}; conexão: {td.conn_state}. Verifique a rede ou o proxy."
+            ) from None
+        if ev[0] == "error":
+            _, code, message = ev
+            log(f"erro do TDLib: {code} {message}")
+            if message in RETRYABLE and last in (
+                "authorizationStateWaitCode",
+                "authorizationStateWaitPassword",
+            ):
+                handle(last)
+                continue
+            raise AuthError(f"{code} {message}")
+        last = ev[1]
+        log(f"estado: {last}")
+        if last == "authorizationStateReady":
+            return prompts
+        handle(last)
 
 
 def choose_chat(td: Td, args: argparse.Namespace) -> int:

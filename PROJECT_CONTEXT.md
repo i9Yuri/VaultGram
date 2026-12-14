@@ -14,6 +14,12 @@ App desktop pessoal (Nobara/KDE, uso local e privado) que usa a conta Telegram d
 | Login real, persistência de sessão, upload/confirmação, IDs temp/final, download por `(chat,msg)` e por `remote_id`, busca por legenda, manifesto no canal, multi-volume real, benchmark 100 MiB | **NÃO executado.** Script `validate.py` escrito, ainda não rodado contra o Telegram: pode ter bugs só visíveis com a rede |
 Resultados reais serão gravados em `~/.local/share/vaultgram/results/*.json` (sanitizados) e copiados para a seção "Resultados reais" abaixo.
 
+## Bug de autenticação corrigido (2026-12-14)
+- Sintoma: `validate login` travava sem saída. Causa raiz: o TDLib não emite nenhum evento (nem `authorizationStateWaitTdlibParameters`) até receber a 1ª requisição; `authenticate()` esperava esse estado antes de enviar algo. Reproduzido com `tdjson` real (receive sem enviar → `None`; após `getOption` → estados chegam).
+- Defeito irmão: erros de requisições de login (`PHONE_CODE_INVALID`, `API_ID_INVALID`...) eram descartados em silêncio. Agora são exibidos (só código e mensagem do TDLib) e códigos/senha errados pedem de novo.
+- Correção: `Td.__init__` envia `getOption version` para iniciar o cliente; `authenticate()` imprime estados/conexão com flush, usa timeout por estado (60 s) e erra com `AuthError` citando último estado e conexão. `Td` aceita `backend=` para testes (`tests/fake_tdjson.py` imita o TDLib: mudo até a 1ª requisição).
+- Prova: sem o kick-start, 5 testes de `tests/test_auth.py` falham; com ele, 22 testes passam. Com o TDLib real e suas credenciais (nada impresso), o programa chegou ao prompt de telefone, sem enviar nada.
+
 ## Como executar (no SEU terminal, na pasta `VaultGram`)
 ```
 .venv/bin/python -m vaultgram.poc.validate setup           # api_id (visível) + api_hash (sem eco) -> ~/.config/vaultgram/credentials.json 0600

@@ -52,3 +52,7 @@ def parse_caption(text: str) -> dict | None:
     except json.JSONDecodeError:
         return None
     return data if isinstance(data, dict) and data.get("v") == 1 else None
+
+
+def build_manifest_caption(upload_uuid: str) -> str:
+    return CAPTION_PREFIX + json.dumps({"v": 1, "t": "m", "u": upload_uuid}, separators=(",", ":"))

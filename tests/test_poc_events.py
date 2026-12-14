@@ -62,3 +62,10 @@ def test_caption_roundtrip_and_foreign_caption():
     assert parse_caption("minha foto") is None
     assert parse_caption("VG1 {quebrado") is None
     assert json.loads(cap[4:])["v"] == 1
+
+
+def test_manifest_caption_roundtrip():
+    from vaultgram.poc.events import build_manifest_caption
+
+    cap = build_manifest_caption("ab" * 16)
+    assert parse_caption(cap) == {"v": 1, "t": "m", "u": "ab" * 16}

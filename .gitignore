@@ -6,3 +6,10 @@ __pycache__/
 .env
 *.session
 tdlib_data/
+credentials.json
+*.key
+results/
+poc_work/
+*.vol
+*.part
+.directory

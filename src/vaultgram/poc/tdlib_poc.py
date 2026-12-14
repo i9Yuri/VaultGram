@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import base64
 import getpass
-import hashlib
 import json
 import os
 import secrets
@@ -23,6 +22,7 @@ from pathlib import Path
 import tdjson
 
 from vaultgram.poc.events import build_caption, document_ref, parse_caption, send_outcome
+from vaultgram.poc.volumes import sha256_file
 
 CONFIG_DIR = Path.home() / ".config" / "vaultgram"
 DATA_DIR = Path.home() / ".local" / "share" / "vaultgram"
@@ -63,6 +63,7 @@ class Td:
         self._n = 0
         self.updates: list[dict] = []
         self.files: dict[int, dict] = {}
+        self.file_events: list[dict] = []
 
     def _send(self, req: dict) -> str:
         self._n += 1
@@ -90,7 +91,19 @@ class Td:
 
     def _track(self, msg: dict) -> None:
         if msg["@type"] == "updateFile":
-            self.files[msg["file"]["id"]] = msg["file"]
+            f = msg["file"]
+            self.files[f["id"]] = f
+            self.file_events.append(
+                {
+                    "t": time.monotonic(),
+                    "id": f["id"],
+                    "size": f.get("size", 0),
+                    "up": f.get("remote", {}).get("uploaded_size", 0),
+                    "down": f.get("local", {}).get("downloaded_size", 0),
+                    "up_active": f.get("remote", {}).get("is_uploading_active", False),
+                    "down_active": f.get("local", {}).get("is_downloading_active", False),
+                }
+            )
 
     def _on_update(self, msg: dict) -> None:
         self._track(msg)
@@ -112,8 +125,27 @@ class Td:
                 return result
         raise TimeoutError("pump_until")
 
+    def close(self) -> None:
+        """Fecha o cliente e espera o flush do banco (necessário para persistir a sessão)."""
+        self._send({"@type": "close"})
+        try:
+            self.pump_until(
+                lambda m: (
+                    True
+                    if m["@type"] == "updateAuthorizationState"
+                    and m["authorization_state"]["@type"] == "authorizationStateClosed"
+                    else None
+                ),
+                timeout=30,
+            )
+        except TimeoutError:
+            pass
 
-def authenticate(td: Td, api_id: int, api_hash: str) -> None:
+
+def authenticate(td: Td, api_id: int, api_hash: str) -> int:
+    """Autentica e devolve quantas interações (telefone/código/senha) foram necessárias."""
+    prompts = 0
+
     def state(msg):
         if msg["@type"] == "updateAuthorizationState":
             return msg["authorization_state"]["@type"]
@@ -141,6 +173,7 @@ def authenticate(td: Td, api_id: int, api_hash: str) -> None:
                 }
             )
         elif st == "authorizationStateWaitPhoneNumber":
+            prompts += 1
             td._send(
                 {
                     "@type": "setAuthenticationPhoneNumber",
@@ -148,6 +181,7 @@ def authenticate(td: Td, api_id: int, api_hash: str) -> None:
                 }
             )
         elif st == "authorizationStateWaitCode":
+            prompts += 1
             td._send(
                 {
                     "@type": "checkAuthenticationCode",
@@ -155,11 +189,12 @@ def authenticate(td: Td, api_id: int, api_hash: str) -> None:
                 }
             )
         elif st == "authorizationStateWaitPassword":
+            prompts += 1
             td._send(
                 {"@type": "checkAuthenticationPassword", "password": getpass.getpass("Senha 2FA: ")}
             )
         elif st == "authorizationStateReady":
-            return
+            return prompts
         elif st in ("authorizationStateClosed", "authorizationStateLoggingOut"):
             sys.exit(f"Sessão encerrada ({st}).")
         elif st != "authorizationStateWaitOtherDeviceConfirmation":
@@ -180,14 +215,6 @@ def choose_chat(td: Td, args: argparse.Namespace) -> int:
         return ids[int(input("Número do chat de teste: "))]
     me = td.call({"@type": "getMe"})["id"]
     return td.call({"@type": "createPrivateChat", "user_id": me, "force": True})["id"]
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while block := f.read(1 << 20):
-            h.update(block)
-    return h.hexdigest()
 
 
 def upload(td: Td, chat_id: int, path: Path, digest: str) -> tuple[int, int, dict]:
@@ -283,7 +310,7 @@ def main() -> None:
     print(f"SHA-256 igual: {ok} | recuperação por busca: {found == msg_id}")
     src.unlink(missing_ok=True)
     dst.unlink(missing_ok=True)
-    td.call({"@type": "close"})
+    td.close()
     sys.exit(0 if ok and found == msg_id else 1)
 
 

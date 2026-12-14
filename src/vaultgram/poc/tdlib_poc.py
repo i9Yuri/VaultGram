@@ -15,9 +15,8 @@ import sys
 import time
 from pathlib import Path
 
-import tdjson
-
 from vaultgram.poc.policy import Policy
+from vaultgram.poc.tdjson_ctypes import load_backend
 
 CONFIG_DIR = Path.home() / ".config" / "vaultgram"
 DATA_DIR = Path.home() / ".local" / "share" / "vaultgram"
@@ -70,11 +69,11 @@ def harden_permissions(paths: list[Path]) -> None:
 class Td:
     """Cliente TDLib síncrono mínimo sobre a interface JSON."""
 
-    def __init__(self, backend=tdjson, policy: Policy | None = None) -> None:
+    def __init__(self, backend=None, policy: Policy | None = None) -> None:
         os.umask(0o077)  # tudo que o TDLib criar nasce sem acesso para grupo/outros
         self.policy = policy or Policy()
         self.harden_paths: list[Path] = []
-        self._td = backend
+        self._td = backend if backend is not None else load_backend()
         # Nível 0 = só erros fatais: o nível 1 já chegou a registrar IDs de usuários no stderr.
         self._td.td_execute(
             json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 0}).encode()

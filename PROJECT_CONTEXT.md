@@ -1,7 +1,9 @@
 # PROJECT_CONTEXT: VaultGram
 
 ## Visão geral
-App desktop pessoal (Nobara/KDE, uso local e privado) que usa a conta Telegram do dono como backend de armazenamento, estilo Drive. Stack: Python 3.14, PySide6, TDLib 1.8.72 oficial compilada localmente (`libtdjson.so` via `ctypes`), SQLite, pytest, ruff.
+App desktop pessoal (Nobara/KDE, uso local e privado, não comercial) que usa a conta Telegram do dono como backend de armazenamento, estilo Drive. Stack: Python 3.14, PySide6, TDLib 1.8.72 oficial compilada localmente (`libtdjson.so` via `ctypes`), SQLite, pytest, ruff.
+
+Evolução futura de escopo (não implementada ainda): suporte multiplataforma para Linux, Windows e Android, com instalação autocontida e configuração inicial guiada.
 
 ## Estado real (Fase 1.2 concluída, 2026-12-14)
 Prova de conceito **100% validada** na conta real, usando `libtdjson.so.1.8.72` oficial compilada do commit `13dc0eb1222c037858df722cb0141ec436bb23b2` (pacote `tdjson` de terceiros desinstalado).
@@ -32,6 +34,29 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 - Validação com transporte simulado: 93 testes, incluindo os 88 anteriores, inspeção de lista e grade em 1366 × 768 e 1920 × 1080, abertura em Wayland, X11 e offscreen com escala 1,5. O instalador foi executado duas vezes no mesmo XDG temporário e o launcher foi validado pelo `desktop-file-validate`. A sessão real da interface precisará ser aberta no terminal do usuário porque o perfil TDLib é somente leitura neste sandbox.
 - Limites da interface: download recursivo de pastas e remoção definitiva ficam indisponíveis. Mudança de concorrência vale na próxima sessão e as chamadas TDLib continuam serializadas.
 - O commit da interface ficou pendente. O Git do monorepo está somente leitura no sandbox e recusou criar `.git/index.lock`.
+
+## Timestamps originais (2026-12-15)
+- `Node` ganhou `source_created_at` e `source_modified_at` (ns UTC, `None` = desconhecido), separados de `created_at` (adição) e `modified_at` (alteração lógica). Captura única no enfileiramento (`core/fsmeta.py`, birth time via `statx`; `st_ctime` nunca é criação). Migração 4 do SQLite, campos no journal/snapshot e no manifesto (`src_created_ns`, `src_modified_ns`). Registros antigos ficam `None`; nada é retransmitido.
+- Download restaura só a modificação (`os.utime`, falha tolerada). O Linux não permite gravar birth time. Lista usa a modificação original (pastas: alteração lógica); detalhes em dois grupos. Detalhes em `docs/CORE_API.md`. Suíte: 143 testes (15 novos em `tests/test_source_times.py`).
+
+## Retomada após reinício e datas lógicas (2026-12-15)
+- Causa: a assinatura da origem incluía `st_dev` (e `st_ctime`). No btrfs o `st_dev` muda a cada boot (55 → 53 no caso real), então toda retomada de upload após reiniciar falhava com `source_changed`, saía de "Em andamento" e ia para o Histórico. Nada foi apagado: o registro, o checkpoint e o volume 0 confirmado seguem no SQLite.
+- Correção: assinatura = `[ino, size, mtime_ns]`; `same_source` aceita o formato antigo de 5 campos ignorando dev/ctime (transferências pendentes antigas continuam válidas). O conteúdo continua protegido pelo SHA-256 por volume. Falha nova abre a aba Histórico; texto de `source_changed` mais claro.
+- `modified_at` só muda em renomear, mover, lixeira e restaurar. Abrir, baixar e favoritar preservam. Registros antigos do journal permanecem como estão.
+- Suíte: 149 testes (`tests/test_resume_and_logical_dates.py`).
+
+## Download recursivo de pastas (2026-12-15)
+- Implementado `enqueue_tree_download` em `Transfers`/`VaultService`, `download_tree` em `DesktopController` e seleção de pastas/mista em `VaultWindow._download_nodes` usando um único `QFileDialog.getExistingDirectory`.
+- Migração 5 adiciona `dest_root` em `transfer`; a fila existente executa cada arquivo com retomada, validação SHA-256 e restauração de `source_modified_at`. Pastas vazias são criadas sem ZIP nem buffering em memória; descendentes selecionados junto à pasta são deduplicados e itens na lixeira são ignorados.
+- Segurança: validação de componentes de caminho (`safe_component`), verificação atômica de conflitos antes de criar pastas/enfileirar, bloqueio de symlinks no enfileiramento, execução e publicação (`_check_contained`).
+- Suíte: 164 testes (`tests/test_tree_download.py`, 15 novos), `ruff check` e `ruff format --check` limpos.
+
+## Escalonamento inteligente de transferências (2026-12-15)
+- Migração 6 adiciona `pause_reason`, `priority` e `defer_count` em `transfer`; bancos v5 com transferências `paused` recebem `pause_reason='user'`.
+- Modo padrão `"smart"` (*Fila inteligente*) e alternativo `"fifo"` (*Ordem de chegada*) em `Config`, `VaultService.set_queue_mode` e Configurações da UI (`queue_mode` em `QSettings`).
+- Faixa expressa e prioridade nativa na TDLib (19.2): `Td` (`poc/tdlib_poc.py`) multiplexa chamadas concorrentes sobre um único leitor `td_receive` com `watch_file`/`wait_file` por `file_id`, e `TdlibTransport` repassa `priority` (8 para envios/downloads grandes em segundo plano, 16 padrão, 24 faixa expressa, 28 prioridade manual) para `preliminaryUploadFile` e `downloadFile` sem cancelar transmissões parciais. No modo `"smart"`, `Transfers.run_ready` mantém 1 worker expresso sob demanda (`_fast_worker`) para itens pequenos (`<= min(volume_size, 64 MiB)` e `<= 0,5x` do restante em execução) enquanto os workers regulares processam arquivos grandes.
+- Fallback seguro: quando a faixa expressa não se aplica (ex.: arquivo multi-volume grande ou prioridade manual sobre outro grande), a preempção cooperativa entre volumes pausa com `pause_reason='auto'`, preserva `checkpoint`/`volume` e retoma sozinha (inclusive após reinício). Proteção anti-inanição após `MAX_DEFERRALS = 3` adiamentos; pausas manuais nunca retomam sozinhas.
+- Suíte: 178 testes (`tests/test_smart_queue.py`, 14 testes), `ruff check` e `ruff format --check` limpos.
 
 ## Pausa e cancelamento
 - A interface desktop foi validada pelo usuário no Nobara/KDE com sessão real. No upload de 19,6 GiB, os controles gravavam o comando no SQLite, mas o worker só o lia depois de retornar do envio síncrono de um volume. O download tinha a mesma limitação.

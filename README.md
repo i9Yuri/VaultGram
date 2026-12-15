@@ -10,8 +10,9 @@ O VaultGram opera integralmente na máquina do usuário, sem servidores intermed
 
 - **Autenticação local segura:** fluxo completo de login no Telegram com suporte a verificação em duas etapas (2FA) e persistência de sessão cifrada localmente.
 - **Divisão e integridade:** fragmentação automática de arquivos acima de 2.000.000.000 bytes em volumes sem compressão, com verificação SHA-256 por volume e por arquivo completo na remontagem atômica.
-- **Fila persistente e retomada:** controle de pausa, retomada, cancelamento e recuperação após interrupções ou falhas de rede, com detalhamento das etapas reais de processamento.
-- **Catálogo virtual e busca:** pastas hierárquicas, renomeação e movimentação lógica sem retransmissão de volumes, busca global (SQLite FTS5), favoritos, recentes e lixeira.
+- **Fila persistente e escalonamento inteligente:** controle de pausa manual/automática, retomada, cancelamento, priorização manual e alternância entre *Fila inteligente* (padrão) e *Ordem de chegada*. Arquivos pequenos utilizam faixa expressa concorrente com prioridade nativa da TDLib sem interromper transferências grandes, com preempção cooperativa entre volumes e proteção anti-inanição.
+- **Preservação de timestamps:** captura em UTC da data de criação (birth time via `statx`, quando suportado) e modificação original separadas das datas do VaultGram, com restauração do `mtime` após download íntegro.
+- **Catálogo virtual e busca:** pastas hierárquicas, download recursivo de pastas (incluindo subpastas vazias), renomeação e movimentação lógica sem retransmissão de volumes, busca global (SQLite FTS5), favoritos, recentes e lixeira.
 - **Catálogo recuperável:** publicação de manifestos, journal de operações e snapshots no canal remoto, permitindo reconstrução completa do catálogo local em caso de perda do banco.
 - **Interface desktop:** visualizações em lista e grade, seleção por retângulo, drag-and-drop interno e envio externo do Dolphin, painel de detalhes e painel inferior expansível de transferências.
 

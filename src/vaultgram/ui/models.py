@@ -42,8 +42,12 @@ ERRORS = {
     "local_io": "Falha de leitura ou gravação local",
     "integrity": "Falha de integridade",
     "remote_missing": "Volume remoto ausente",
-    "source_changed": "Origem alterada",
+    "source_changed": "O arquivo de origem foi modificado, substituído ou movido",
     "destination_exists": "Já existe um arquivo no destino",
+    "destination_busy": "Destino já está na fila",
+    "destination_conflict": "Há itens com o mesmo caminho de destino",
+    "invalid_destination": "O destino precisa ser um diretório existente",
+    "unsafe_destination": "O destino contém link simbólico ou saiu da pasta escolhida",
     "remote_identity": "Referência remota divergente",
     "forbidden": "Operação negada",
     "auth_required": "Sessão indisponível",
@@ -79,6 +83,15 @@ def date_text(value: int | None) -> str:
         if value
         else "—"
     )
+
+
+def listed_modified(node) -> int | None:
+    """Pastas virtuais usam a alteração lógica; arquivos, a modificação original (se conhecida)."""
+    return node.modified_at if node.kind == "folder" else node.source_modified_at
+
+
+def original_date_text(value: int | None, unknown: str) -> str:
+    return date_text(value) if value else unknown
 
 
 def file_icon(node) -> str:
@@ -197,7 +210,7 @@ class FileModel(QAbstractTableModel):
                 node.name,
                 file_type(node),
                 human_bytes(node.size),
-                date_text(node.modified_at),
+                original_date_text(listed_modified(node), "Desconhecida"),
                 state,
             )[column]
         if role == SORT:
@@ -205,13 +218,15 @@ class FileModel(QAbstractTableModel):
                 node.name.casefold(),
                 file_type(node),
                 node.size if node.size is not None else -1,
-                node.modified_at,
+                listed_modified(node) or -1,
                 state,
             )[column]
         if role == Qt.ItemDataRole.DecorationRole and column == 0:
             glyph = file_icon(node)
             return icon(glyph, "#73afe9" if glyph == "folder" else "#739abf")
         if role == Qt.ItemDataRole.ToolTipRole:
+            if column == 3 and node.kind == "file" and not node.source_modified_at:
+                return "Data de modificação original desconhecida"
             return node.name
         if role == Qt.ItemDataRole.TextAlignmentRole and column == 2:
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -301,15 +316,22 @@ class TransferModel(QAbstractTableModel):
         if role == DISPLAY:
             if status.state == "running" and status.stage_detail:
                 state = status.stage_detail
+            elif status.state == "paused" and status.pause_reason == "auto":
+                state = "Pausada automaticamente"
+                if status.priority > 0:
+                    state += " · Priorizada"
             elif status.state == "retry" and status.error == "send_unconfirmed":
                 state = "Aguardando confirmação do Telegram"
             else:
                 state = STATES[status.state]
                 if status.error:
                     state += " · " + ERRORS.get(status.error, status.error)
+                elif status.priority > 0 and status.state in {"queued", "retry"}:
+                    state += " · Priorizada"
             if indeterminate:
                 short_indet = {
                     "reconciling": "Aguardando confirmação…",
+                    "resuming_auto": "Retomada automaticamente…",
                     "confirming_volume": "Confirmando envio…",
                     "publishing_manifest": "Publicando manifesto…",
                     "updating_catalog": "Atualizando catálogo…",

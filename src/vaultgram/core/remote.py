@@ -11,7 +11,7 @@ from threading import RLock
 
 from vaultgram.poc.events import parse_caption
 
-from .catalog import RECORD_FIELDS, Catalog, encode
+from .catalog import OPTIONAL_FIELDS, RECORD_FIELDS, Catalog, encode
 from .contracts import (
     MAX_VOLUME,
     Config,
@@ -30,6 +30,10 @@ UUID = re.compile(r"[0-9a-f]{32}")
 
 def ignore_progress(_done: int, _total: int) -> None:
     pass
+
+
+def valid_instant(value) -> bool:
+    return value is None or (type(value) is int and abs(value) < 2**63)
 
 
 def validate_manifest(raw: dict, chat_id: int) -> None:
@@ -67,6 +71,9 @@ def validate_manifest(raw: dict, chat_id: int) -> None:
             ):
                 raise ValueError
             ids.add(volume["msg"])
+        for key in ("src_created_ns", "src_modified_ns"):
+            if not valid_instant(raw.get(key)):
+                raise ValueError
     except (KeyError, TypeError, ValueError):
         raise VaultError("integrity", "Estrutura do manifesto ou referência inválida.") from None
 
@@ -172,8 +179,12 @@ class RemoteStore:
             with self.catalog.transaction() as db:
                 db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
 
+        priority = getattr(progress, "priority", 16)
         return self.call(
-            self.transport.send, path, caption, TransferControl(progress, check, mark, reject)
+            self.transport.send,
+            path,
+            caption,
+            TransferControl(progress, check, mark, reject, priority=priority),
         )
 
     def publish(
@@ -412,6 +423,7 @@ class RemoteStore:
 
     def _apply(self, db, nodes: list, deleted: list) -> None:
         ids = set()
+        prepared = []  # cópias: os registros originais compõem o journal e não podem mudar
         if not isinstance(nodes, list) or not isinstance(deleted, list):
             raise VaultError("integrity", "Operação remota inválida.")
         for record in nodes:
@@ -425,11 +437,26 @@ class RemoteStore:
             ):
                 raise VaultError("integrity", "Objeto remoto inválido.")
             ids.add(node_id)
+            record = dict(record)
+            prepared.append(record)
+            for key in OPTIONAL_FIELDS:
+                if not valid_instant(record.get(key)):
+                    raise VaultError("integrity", "Timestamp original inválido.")
             if record["kind"] == "file":
                 manifest = json.loads(record["manifest"])
                 validate_manifest(manifest, self.config.chat_id)
                 if any(record[key] != manifest[key] for key in ("id", "size", "sha256")):
                     raise VaultError("integrity", "Arquivo e manifesto divergentes.")
+                # O manifesto guarda os instantes originais: registros sem eles os herdam dele.
+                for key, field in (
+                    ("src_created_ns", "source_created_at"),
+                    ("src_modified_ns", "source_modified_at"),
+                ):
+                    known, current = manifest.get(key), record.get(field)
+                    if known is not None and current is not None and known != current:
+                        raise VaultError("integrity", "Timestamp original e manifesto divergentes.")
+                    if current is None and known is not None:
+                        record[field] = known
         for node_id in deleted:
             if node_id in ids or not UUID.fullmatch(node_id):
                 raise VaultError("integrity", "Identificador de exclusão inválido.")
@@ -444,7 +471,7 @@ class RemoteStore:
             db.execute("DELETE FROM node WHERE id=?", (node_id,))
         for node_id in ids:
             db.execute("UPDATE node SET name_key=? WHERE id=?", ("\0" + node_id, node_id))
-        for record in nodes:
+        for record in prepared:
             if db.execute(
                 "SELECT 1 FROM node WHERE id=? AND state='uploading'", (record["id"],)
             ).fetchone():

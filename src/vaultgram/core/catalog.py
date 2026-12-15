@@ -80,9 +80,25 @@ MIGRATIONS = (
       JOIN transfer t ON t.node_id=v.node_id
       WHERE t.direction='up' AND t.state='cancelled';
     """,
+    """
+    ALTER TABLE node ADD COLUMN source_created_at INTEGER;
+    ALTER TABLE node ADD COLUMN source_modified_at INTEGER;
+    """,
+    """
+    ALTER TABLE transfer ADD COLUMN dest_root TEXT;
+    """,
+    """
+    ALTER TABLE transfer ADD COLUMN pause_reason TEXT;
+    ALTER TABLE transfer ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE transfer ADD COLUMN defer_count INTEGER NOT NULL DEFAULT 0;
+    UPDATE transfer SET pause_reason='user' WHERE state='paused' AND pause_reason IS NULL;
+    """,
 )
 NODE_FIELDS = tuple(f.name for f in fields(Node))
 RECORD_FIELDS = (*NODE_FIELDS, "manifest")
+# Campos acrescentados depois da v1 do journal: ausentes em registros antigos e nunca apagados por eles.
+ACCESS_ACTIONS = ("open", "favorite")
+OPTIONAL_FIELDS = ("source_created_at", "source_modified_at")
 
 
 def name_key(name: str) -> str:
@@ -178,11 +194,19 @@ class Catalog:
     @staticmethod
     def put(db: sqlite3.Connection, record: dict) -> None:
         keys = (*RECORD_FIELDS, "name_key")
-        values = [record[key] for key in RECORD_FIELDS]
+        values = [
+            record.get(key) if key in OPTIONAL_FIELDS else record[key] for key in RECORD_FIELDS
+        ]
         values.append(name_key(record["name"]))
         columns = ",".join(keys)
         placeholders = ",".join("?" for _ in keys)
-        updates = ",".join(f"{key}=excluded.{key}" for key in keys if key != "id")
+        updates = ",".join(
+            f"{key}=COALESCE(excluded.{key},node.{key})"
+            if key in OPTIONAL_FIELDS
+            else f"{key}=excluded.{key}"
+            for key in keys
+            if key != "id"
+        )
         db.execute(
             f"INSERT INTO node({columns}) VALUES({placeholders}) "
             f"ON CONFLICT(id) DO UPDATE SET {updates}",
@@ -198,6 +222,8 @@ class Catalog:
         *,
         size: int | None = None,
         mime: str | None = None,
+        source_created_at: int | None = None,
+        source_modified_at: int | None = None,
     ) -> str:
         cls.require_parent(db, parent_id)
         now = time.time_ns()
@@ -217,6 +243,8 @@ class Catalog:
             now,
             now,
             None,
+            source_created_at,
+            source_modified_at,
         )
         cls.put(db, {**asdict(node), "manifest": None})
         return node_id
@@ -353,10 +381,11 @@ class Catalog:
         else:
             raise VaultError("invalid_change", "Alteração inválida.")
         assignments = ",".join(f"{key}=?" for key in update)
-        db.execute(
-            f"UPDATE node SET {assignments},modified_at=? WHERE id=?",
-            (*update.values(), now, change.node_id),
-        )
+        values = [*update.values()]
+        if action not in ACCESS_ACTIONS:  # abrir e favoritar não alteram o objeto
+            assignments += ",modified_at=?"
+            values.append(now)
+        db.execute(f"UPDATE node SET {assignments} WHERE id=?", (*values, change.node_id))
 
     def purge(self, node_id: str, *, confirm: bool = False) -> None:
         if confirm is not True:

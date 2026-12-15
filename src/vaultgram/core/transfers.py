@@ -9,28 +9,63 @@ import stat
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Condition, Lock, RLock
 
 from vaultgram.poc.events import build_caption, parse_caption
 from vaultgram.poc.volumes import CHUNK, Volume, build_manifest, sha256_file
 
-from .catalog import Catalog, encode
+from .catalog import Catalog, encode, name_key
 from .contracts import MessageRef, QueueProgress, TransferControl, TransferStatus, VaultError
+from .fsmeta import restore_mtime, source_times
 from .remote import RemoteStore, ignore_progress, validate_manifest
 
 ACTIVE = ("queued", "running", "paused", "retry")
 STOPPING = {"paused": "pausing", "cancelled": "cancelling"}
+MAX_DEFERRALS = 3
+PREEMPT_FACTOR = 2
+FAST_LANE_LIMIT = 64 * 1024 * 1024
+PRIORITY_BACKGROUND = 8
+PRIORITY_NORMAL = 16
+PRIORITY_FAST = 24
+PRIORITY_MANUAL = 28
 TRANSFER_ROWS = (
-    "SELECT t.*,n.size,n.manifest,n.parent_id,n.name,n.mime,n.created_at "
+    "SELECT t.*,n.size,n.manifest,n.parent_id,n.name,n.mime,n.created_at,"
+    "n.source_created_at,n.source_modified_at "
     "FROM transfer t JOIN node n ON n.id=t.node_id"
 )
 
 
 def signature(st: os.stat_result) -> str:
-    return encode([st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+    # `st_dev` não é estável entre reinícios (subvolumes btrfs, USB) e `st_ctime` muda com
+    # chmod, links e xattrs. O conteúdo já enviado é protegido pelo SHA-256 de cada volume.
+    return encode([st.st_ino, st.st_size, st.st_mtime_ns])
+
+
+def same_source(st: os.stat_result, stored: str | None) -> bool:
+    """Compara com a assinatura salva. Aceita o formato antigo [dev, ino, size, mtime, ctime]."""
+    try:
+        saved = json.loads(stored)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(saved, list) and len(saved) == 5:
+        saved = saved[1:4]
+    return saved == [st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+def safe_component(name: str) -> str:
+    """Nome de catálogo utilizável como um único componente de caminho local."""
+    try:
+        name_key(name)
+    except VaultError:
+        raise VaultError("invalid_name", "O catálogo contém um nome de arquivo inseguro.") from None
+    return name
+
+
+def _fast_limit(volume_size: int) -> int:
+    return min(volume_size, FAST_LANE_LIMIT)
 
 
 def source_info(path: Path):
@@ -49,8 +84,12 @@ class Transfers:
         self.config = remote.config
         self._run_lock = Lock()
         self._progress_lock = RLock()
+        self._queue_cond = Condition()
         self._live: dict[int, tuple[int, float, int, float, float]] = {}
         self._stages: dict[int, tuple[str, str, bool]] = {}
+        self._auto_resumed: set[int] = set()
+        self._fast_running: set[int] = set()
+        self._queue_mode = self.config.queue_mode
         self._events: deque[TransferStatus] = deque(maxlen=1024)
         self._recover_workers()
         with catalog.transaction() as db:
@@ -108,10 +147,13 @@ class Transfers:
                         (node_id, node_id),
                     )
                 pending = row["direction"] == "up" and self._has_publication(db, node_id)
+                next_state = "retry" if pending else row["command"] or "queued"
                 db.execute(
-                    "UPDATE transfer SET state=?,command=?,error=NULL,retry_at=0 WHERE id=?",
+                    "UPDATE transfer SET state=?,pause_reason=?,command=?,error=NULL,retry_at=0 "
+                    "WHERE id=?",
                     (
-                        "retry" if pending else row["command"] or "queued",
+                        next_state,
+                        "user" if next_state == "paused" else None,
                         row["command"] if pending else None,
                         row["id"],
                     ),
@@ -131,15 +173,28 @@ class Transfers:
             is not None
         )
 
+    def _wake_queue(self) -> None:
+        with self._queue_cond:
+            self._queue_cond.notify_all()
+
     def enqueue_upload(self, path: Path, parent_id: str | None, name: str | None) -> int:
         with self.catalog.names(), self.catalog.transaction() as db:
-            return self._enqueue_upload(db, path, parent_id, name)
+            tid = self._enqueue_upload(db, path, parent_id, name)
+        self._wake_queue()
+        return tid
 
     def _enqueue_upload(self, db, path: Path, parent_id: str | None, name: str | None) -> int:
         st = source_info(path)
         mime = mimetypes.guess_type(str(path))[0]
+        times = source_times(path, st)
         node_id = self.catalog.create(
-            db, path.name if name is None else name, parent_id, size=st.st_size, mime=mime
+            db,
+            path.name if name is None else name,
+            parent_id,
+            size=st.st_size,
+            mime=mime,
+            source_created_at=times.created_ns,
+            source_modified_at=times.modified_ns,
         )
         return db.execute(
             "INSERT INTO transfer(node_id,direction,state,path,source_signature,volume_size) "
@@ -167,7 +222,9 @@ class Transfers:
                     else:
                         transfers.append(self._enqueue_upload(db, child, parent, None))
             self.catalog.record(db, "mkdir_tree", folders)
-            return root, transfers
+        if transfers:
+            self._wake_queue()
+        return root, transfers
 
     def enqueue_download(self, node_id: str, dest: Path) -> int:
         if dest.exists() or dest.is_symlink():
@@ -177,13 +234,127 @@ class Transfers:
                 node = self.catalog.require(db, node_id, visible=True)
                 if node["kind"] != "file":
                     raise VaultError("invalid_source", "Selecione um arquivo para baixar.")
-                return db.execute(
-                    "INSERT INTO transfer(node_id,direction,state,path,volume_size) "
-                    "VALUES(?,'down','queued',?,?)",
-                    (node_id, str(dest.resolve()), json.loads(node["manifest"])["volume_size"]),
-                ).lastrowid
+                tid = self._insert_download(db, node, dest.resolve(), None)
         except sqlite3.IntegrityError:
             raise VaultError("destination_busy", "Destino já está na fila.") from None
+        self._wake_queue()
+        return tid
+
+    @staticmethod
+    def _insert_download(db, node, dest: Path, root: Path | None) -> int:
+        return db.execute(
+            "INSERT INTO transfer(node_id,direction,state,path,volume_size,dest_root) "
+            "VALUES(?,'down','queued',?,?,?)",
+            (
+                node["id"],
+                str(dest),
+                json.loads(node["manifest"])["volume_size"],
+                None if root is None else str(root),
+            ),
+        ).lastrowid
+
+    def enqueue_tree_download(self, node_ids: Sequence[str], dest_dir: Path) -> list[int]:
+        """Enfileira arquivos e pastas sob `dest_dir`, reproduzindo a hierarquia.
+
+        Tudo ou nada: qualquer conflito aborta antes de criar diretórios ou transferências.
+        Pastas já existentes no destino são reaproveitadas; arquivos existentes nunca.
+        """
+        try:
+            root = dest_dir.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise VaultError(
+                "invalid_destination", "O destino precisa ser um diretório existente."
+            ) from None
+        if not root.is_dir():
+            raise VaultError("invalid_destination", "O destino precisa ser um diretório.")
+        try:
+            with self.catalog.transaction() as db:
+                folders, files = self._plan_tree(db, node_ids)
+                planned = {*(path for path in folders), *(path for path, _ in files)}
+                if len(planned) != len(folders) + len(files):
+                    raise VaultError(
+                        "destination_conflict", "Há itens com o mesmo caminho de destino."
+                    )
+                for path in folders:
+                    self._check_destination(root, path, is_dir=True)
+                for path, _ in files:
+                    self._check_destination(root, path, is_dir=False)
+                for path in folders:  # pais antes dos filhos (ordem do plano)
+                    target_dir = root.joinpath(*path)
+                    if not target_dir.is_relative_to(root):
+                        raise VaultError(
+                            "unsafe_destination", "O destino saiu do diretório escolhido."
+                        )
+                    target_dir.mkdir(exist_ok=True)
+                ids = []
+                for path, node in files:
+                    dest = root.joinpath(*path)
+                    if not dest.is_relative_to(root):
+                        raise VaultError(
+                            "unsafe_destination", "O destino saiu do diretório escolhido."
+                        )
+                    ids.append(self._insert_download(db, node, dest, root))
+        except sqlite3.IntegrityError:
+            raise VaultError("destination_busy", "Destino já está na fila.") from None
+        if ids:
+            self._wake_queue()
+        return ids
+
+    def _plan_tree(self, db, node_ids: Sequence[str]):
+        """Devolve (pastas, arquivos) com caminhos relativos validados. Ignora a lixeira."""
+        rows = {}
+        for node_id in dict.fromkeys(node_ids):
+            row = self.catalog.require(db, node_id)
+            if (
+                row["trashed_at"] is None
+                and row["state"] == "ready"
+                and db.execute("SELECT 1 FROM visible WHERE id=?", (node_id,)).fetchone()
+                is not None
+            ):
+                rows[node_id] = row
+        covered = set()
+        for node_id, row in rows.items():
+            if row["kind"] == "folder":
+                covered.update(set(self.catalog.subtree(db, node_id)) - {node_id})
+        folders: list[tuple[str, ...]] = []
+        files: list[tuple[tuple[str, ...], object]] = []
+
+        def walk(row, prefix):
+            part = safe_component(row["name"])
+            path = (*prefix, part)
+            if row["kind"] == "file":
+                files.append((path, row))
+                return
+            folders.append(path)
+            for child in db.execute(
+                "SELECT * FROM node WHERE parent_id=? AND trashed_at IS NULL AND state='ready' "
+                "ORDER BY kind DESC,name_key,id",
+                (row["id"],),
+            ):
+                walk(child, path)
+
+        for node_id, row in rows.items():
+            if node_id not in covered:
+                walk(row, ())
+        return folders, files
+
+    @staticmethod
+    def _check_destination(root: Path, parts: tuple[str, ...], *, is_dir: bool) -> None:
+        """Nenhum componente existente pode ser link simbólico; arquivos nunca são sobrescritos."""
+        current = root
+        for index, part in enumerate(parts):
+            current = current / part
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                return  # o resto não existe: será criado por nós
+            last = index == len(parts) - 1
+            if stat.S_ISLNK(info.st_mode):
+                raise VaultError("unsafe_destination", "O destino contém um link simbólico.")
+            if not stat.S_ISDIR(info.st_mode):
+                raise VaultError("destination_exists", "Já existe um arquivo no destino.")
+            if last and not is_dir:
+                raise VaultError("destination_exists", "Já existe uma pasta com esse nome.")
 
     @staticmethod
     def _select(db, tid: int):
@@ -244,6 +415,9 @@ class Transfers:
             stage,
             stage_detail,
             determinate,
+            row["pause_reason"],
+            row["priority"],
+            row["id"] in self._auto_resumed,
         )
 
     def status(self, tid: int) -> TransferStatus:
@@ -306,6 +480,34 @@ class Transfers:
         if delta >= 0.25:
             self._emit(tid)
 
+    def set_queue_mode(self, mode: str) -> None:
+        if mode not in {"smart", "fifo"}:
+            raise VaultError("config", "Modo de escalonamento inválido.")
+        self._queue_mode = mode
+        self._wake_queue()
+
+    def queue_mode(self) -> str:
+        return self._queue_mode
+
+    def prioritize(self, tid: int) -> None:
+        with self.catalog.transaction() as db:
+            row = self._select(db, tid)
+            state = row["state"]
+            if row["error"] == "interrupt_unconfirmed" or row["command"] == "cancelled":
+                raise VaultError("invalid_state", "Transferência não pode ser priorizada agora.")
+            if state not in ("queued", "retry") and not (
+                state == "paused" and row["pause_reason"] == "auto"
+            ):
+                raise VaultError("invalid_state", "Selecione uma transferência aguardando na fila.")
+            priority = db.execute("SELECT COALESCE(MAX(priority),0)+1 FROM transfer").fetchone()[0]
+            db.execute(
+                "UPDATE transfer SET priority=?,state=CASE WHEN state='paused' THEN 'queued' "
+                "ELSE state END,pause_reason=NULL,retry_at=0 WHERE id=?",
+                (priority, tid),
+            )
+        self._emit(tid)
+        self._wake_queue()
+
     def command(self, tid: int, action: str) -> None:
         cleanup = None
         with self.catalog.transaction() as db:
@@ -317,8 +519,8 @@ class Transfers:
                 if row["command"] == "cancelled":
                     raise VaultError("invalid_state", "O cancelamento ainda está em reconciliação.")
                 db.execute(
-                    "UPDATE transfer SET state='queued',command=NULL,retry_at=0,attempts=0,error=NULL "
-                    "WHERE id=?",
+                    "UPDATE transfer SET state='queued',pause_reason=NULL,command=NULL,"
+                    "retry_at=0,attempts=0,error=NULL WHERE id=?",
                     (tid,),
                 )
             elif action in ("paused", "cancelled") and state == "running":
@@ -327,14 +529,25 @@ class Transfers:
                     "UPDATE transfer SET command=? WHERE id=? AND command IS NOT 'cancelled'",
                     (action, tid),
                 )
+            elif action == "paused" and state == "paused" and row["pause_reason"] == "auto":
+                db.execute(
+                    "UPDATE transfer SET pause_reason='user',command=NULL,retry_at=0 WHERE id=?",
+                    (tid,),
+                )
             elif (action == "cancelled" and state in (*ACTIVE, "failed")) or (
                 action == "paused" and state in ("queued", "retry")
             ):
                 pending = row["direction"] == "up" and self._has_publication(db, row["node_id"])
                 command = "cancelled" if row["command"] == "cancelled" else action
+                next_state = "retry" if pending else command
                 db.execute(
-                    "UPDATE transfer SET state=?,command=?,retry_at=0 WHERE id=?",
-                    ("retry" if pending else command, command if pending else None, tid),
+                    "UPDATE transfer SET state=?,pause_reason=?,command=?,retry_at=0 WHERE id=?",
+                    (
+                        next_state,
+                        "user" if next_state == "paused" else None,
+                        command if pending else None,
+                        tid,
+                    ),
                 )
                 if command == "cancelled" and not pending:
                     cleanup = row
@@ -343,6 +556,7 @@ class Transfers:
         if cleanup is not None:
             self._clean_cancelled(cleanup)
         self._emit(tid)
+        self._wake_queue()
 
     def _clean_cancelled(self, row) -> None:
         if row["direction"] == "down":
@@ -361,10 +575,135 @@ class Transfers:
         if command:
             raise VaultError(command, "Transferência interrompida pelo usuário.")
 
-    def _control(self, tid: int, base: int, size: int) -> TransferControl:
+    @staticmethod
+    def _eligible_rows(db, now: float):
+        return db.execute(
+            "SELECT t.*,n.size FROM transfer t JOIN node n ON n.id=t.node_id "
+            "WHERE ((t.state IN ('queued','retry') AND t.retry_at<=?) "
+            "OR (t.state='paused' AND t.pause_reason='auto')) "
+            "ORDER BY t.id",
+            (now,),
+        ).fetchall()
+
+    @staticmethod
+    def _rank_key(row, mode: str):
+        if mode == "fifo":
+            return (0 if row["priority"] > 0 else 1, -row["priority"], row["id"])
+        remaining = max(0, row["size"] - row["bytes_done"])
+        promoted = 1 if row["defer_count"] >= MAX_DEFERRALS else 0
+        return (
+            0 if row["priority"] > 0 else 1,
+            -row["priority"],
+            1 - promoted,
+            row["id"] if promoted else remaining,
+            row["id"],
+        )
+
+    def _next_job(self, db, now: float):
+        eligible = self._eligible_rows(db, now)
+        if not eligible:
+            return None
+        mode = self._queue_mode
+        chosen = min(eligible, key=lambda row: self._rank_key(row, mode))
+        if mode == "smart" and chosen["priority"] == 0:
+            deferred = [
+                (row["id"],)
+                for row in eligible
+                if row["id"] < chosen["id"] and row["priority"] == 0
+            ]
+            if deferred:
+                db.executemany("UPDATE transfer SET defer_count=defer_count+1 WHERE id=?", deferred)
+        return chosen
+
+    def _next_fast_job(self, db, now: float):
+        """Seleciona item pequeno ou priorizado para faixa expressa quando workers regulares levam itens grandes."""
+        if self._queue_mode != "smart":
+            return None
+        running = db.execute(
+            "SELECT t.*,n.size FROM transfer t JOIN node n ON n.id=t.node_id WHERE t.state='running'"
+        ).fetchall()
+        if not running:
+            return None
+        if any(
+            max(0, r["size"] - r["bytes_done"]) <= _fast_limit(r["volume_size"]) for r in running
+        ):
+            return None
+        min_running_rem = min(max(0, r["size"] - r["bytes_done"]) for r in running)
+        max_running_pri = max(r["priority"] for r in running)
+        eligible = self._eligible_rows(db, now)
+        fast = [
+            row
+            for row in eligible
+            if max(0, row["size"] - row["bytes_done"]) <= _fast_limit(row["volume_size"])
+            and (
+                row["priority"] > max_running_pri
+                or max(0, row["size"] - row["bytes_done"]) * PREEMPT_FACTOR <= min_running_rem
+            )
+        ]
+        if not fast:
+            return None
+        chosen = min(fast, key=lambda row: self._rank_key(row, "smart"))
+        if chosen["priority"] == 0:
+            deferred = [
+                (row["id"],)
+                for row in eligible
+                if row["id"] < chosen["id"] and row["priority"] == 0
+            ]
+            if deferred:
+                db.executemany("UPDATE transfer SET defer_count=defer_count+1 WHERE id=?", deferred)
+        return chosen
+
+    def _should_preempt(self, db, running, now: float) -> bool:
+        if running["command"]:
+            return False
+        if running["direction"] == "up" and self._has_publication(db, running["node_id"]):
+            return False
+        eligible = self._eligible_rows(db, now)
+        if not eligible:
+            return False
+        mode = self._queue_mode
+        best = min(eligible, key=lambda row: self._rank_key(row, mode))
+        if best["priority"] > running["priority"]:
+            return True
+        if mode != "smart" or best["priority"] < running["priority"]:
+            return False
+        if running["defer_count"] >= MAX_DEFERRALS:
+            return False
+        running_remaining = max(0, running["size"] - running["bytes_done"])
+        best_remaining = max(0, best["size"] - best["bytes_done"])
+        # Só interrompe se houver mais de um volume restante (ou antes de iniciar o primeiro)
+        # e o candidato for suficientemente menor para compensar a troca de contexto.
+        has_multi_left = running_remaining > running["volume_size"] or running["checkpoint"] == 0
+        return has_multi_left and best_remaining * PREEMPT_FACTOR <= running_remaining
+
+    def _yield_if_preempted(self, tid: int) -> None:
+        """Ponto seguro entre volumes: verifica comando manual e preempção cooperativa."""
+        with self.catalog.transaction() as db:
+            running = self._select(db, tid)
+            if running["command"]:
+                raise VaultError(running["command"], "Transferência interrompida pelo usuário.")
+            if self._should_preempt(db, running, time.time()):
+                raise VaultError(
+                    "preempted", "Transferência pausada automaticamente por prioridade."
+                )
+
+    def _td_priority(self, row) -> int:
+        if row["priority"] > 0:
+            return PRIORITY_MANUAL
+        with self._progress_lock:
+            fast = row["id"] in self._fast_running
+        remaining = max(0, row["size"] - row["bytes_done"])
+        if fast or remaining <= _fast_limit(row["volume_size"]):
+            return PRIORITY_FAST
+        return PRIORITY_BACKGROUND if self._queue_mode == "smart" else PRIORITY_NORMAL
+
+    def _control(
+        self, tid: int, base: int, size: int, priority: int = PRIORITY_NORMAL
+    ) -> TransferControl:
         return TransferControl(
             lambda done, _: self._sample(tid, base + min(size, max(0, done))),
             lambda: self._stop(tid),
+            priority=priority,
         )
 
     def run_ready(self, stop_requested: Callable[[], bool] | None = None) -> list[TransferStatus]:
@@ -372,46 +711,134 @@ class Transfers:
             raise VaultError("busy", "Fila em execução.")
         try:
             self._recover_workers()
-            with ThreadPoolExecutor(max_workers=self.config.concurrency) as pool:
+            state = {"active_regular": self.config.concurrency, "fast_busy": False, "abort": False}
+            with ThreadPoolExecutor(max_workers=self.config.concurrency + 1) as pool:
                 executions = [
-                    pool.submit(self._worker, stop_requested)
+                    pool.submit(self._worker, stop_requested, state)
                     for _ in range(self.config.concurrency)
                 ]
-                ids = sorted(tid for future in executions for tid in future.result())
+                executions.append(pool.submit(self._fast_worker, stop_requested, state))
+                try:
+                    ids = sorted(tid for future in executions for tid in future.result())
+                except BaseException:
+                    with self._queue_cond:
+                        state["abort"] = True
+                        self._queue_cond.notify_all()
+                    raise
             return [self.status(tid) for tid in ids]
         finally:
             self._run_lock.release()
 
-    def _worker(self, stop_requested: Callable[[], bool] | None) -> list[int]:
+    def _worker(self, stop_requested: Callable[[], bool] | None, state: dict) -> list[int]:
         visited = []
-        while stop_requested is None or not stop_requested():
-            with self.catalog.transaction() as db:
-                now = time.time()
-                if self.remote.blocked_until(db) > now:
+        try:
+            while True:
+                with self._queue_cond:
+                    if state["abort"]:
+                        return visited
+                if stop_requested is not None and stop_requested():
                     return visited
-                job = db.execute(
-                    "SELECT id FROM transfer WHERE state IN ('queued','retry') AND retry_at<=? "
-                    "ORDER BY id LIMIT 1",
-                    (now,),
-                ).fetchone()
-                if job is None:
+                blocked = False
+                job = None
+                row = None
+                resumed_auto = False
+                with self.catalog.transaction() as db:
+                    now = time.time()
+                    if self.remote.blocked_until(db) > now:
+                        blocked = True
+                    else:
+                        job = self._next_job(db, now)
+                        if job is not None:
+                            tid = job["id"]
+                            resumed_auto = (
+                                job["state"] == "paused" and job["pause_reason"] == "auto"
+                            )
+                            db.execute(
+                                "UPDATE transfer SET state='running',pause_reason=NULL,"
+                                "attempts=attempts+1,error=NULL WHERE id=?",
+                                (tid,),
+                            )
+                            row = self._select(db, tid)
+                if row is None:
+                    if not blocked:
+                        with self._queue_cond:
+                            if state["fast_busy"] and not state["abort"]:
+                                self._queue_cond.wait(0.1)
+                                continue
                     return visited
-                tid = job["id"]
-                db.execute(
-                    "UPDATE transfer SET state='running',attempts=attempts+1,error=NULL WHERE id=?",
-                    (tid,),
-                )
-                row = self._select(db, tid)
-            visited.append(tid)
-            self._execute(row)
-        return visited
+                visited.append(tid)
+                self._execute(row, resumed_auto=resumed_auto)
+                self._wake_queue()
+        except BaseException:
+            with self._queue_cond:
+                state["abort"] = True
+                self._queue_cond.notify_all()
+            raise
+        finally:
+            with self._queue_cond:
+                state["active_regular"] -= 1
+                self._queue_cond.notify_all()
 
-    def _execute(self, row) -> None:
+    def _fast_worker(self, stop_requested: Callable[[], bool] | None, state: dict) -> list[int]:
+        visited = []
+        try:
+            while True:
+                with self._queue_cond:
+                    if state["abort"]:
+                        return visited
+                if stop_requested is not None and stop_requested():
+                    return visited
+                row = None
+                resumed_auto = False
+                with self.catalog.transaction() as db:
+                    now = time.time()
+                    if self.remote.blocked_until(db) <= now:
+                        job = self._next_fast_job(db, now)
+                        if job is not None:
+                            tid = job["id"]
+                            resumed_auto = (
+                                job["state"] == "paused" and job["pause_reason"] == "auto"
+                            )
+                            db.execute(
+                                "UPDATE transfer SET state='running',pause_reason=NULL,"
+                                "attempts=attempts+1,error=NULL WHERE id=?",
+                                (tid,),
+                            )
+                            row = self._select(db, tid)
+                if row is None:
+                    with self._queue_cond:
+                        if state["active_regular"] <= 0 or state["abort"]:
+                            return visited
+                        self._queue_cond.wait(0.1)
+                    continue
+                with self._queue_cond:
+                    state["fast_busy"] = True
+                    self._queue_cond.notify_all()
+                try:
+                    visited.append(tid)
+                    self._execute(row, resumed_auto=resumed_auto, fast_lane=True)
+                finally:
+                    with self._queue_cond:
+                        state["fast_busy"] = False
+                        self._queue_cond.notify_all()
+        except BaseException:
+            with self._queue_cond:
+                state["abort"] = True
+                self._queue_cond.notify_all()
+            raise
+
+    def _execute(self, row, *, resumed_auto: bool = False, fast_lane: bool = False) -> None:
         tid = row["id"]
         started = time.monotonic()
         with self._progress_lock:
             self._live[tid] = row["bytes_done"], started, row["bytes_done"], 0.0, started
-            self._stages[tid] = ("preparing", "Preparando transferência", False)
+            if fast_lane:
+                self._fast_running.add(tid)
+            if resumed_auto:
+                self._auto_resumed.add(tid)
+                self._stages[tid] = ("resuming_auto", "Retomada automaticamente", False)
+            else:
+                self._stages[tid] = ("preparing", "Preparando transferência", False)
         self._emit(tid)
         try:
             self._run_job(row, started)
@@ -419,6 +846,8 @@ class Transfers:
             with self._progress_lock:
                 self._live.pop(tid, None)
                 self._stages.pop(tid, None)
+                self._auto_resumed.discard(tid)
+                self._fast_running.discard(tid)
         self._emit(tid)
 
     def _run_job(self, row, started: float) -> None:
@@ -442,25 +871,33 @@ class Transfers:
         with self.catalog.transaction() as db:
             command = self._select(db, tid)["command"]
             if error is not None:
-                state, delay = "failed", 0.0
+                state, delay, pause_reason = "failed", 0.0, None
                 unconfirmed = error.code == "interrupt_unconfirmed"
                 pending = row["direction"] == "up" and self._has_publication(db, row["node_id"])
-                if pending:
+                preempted = error.code == "preempted" and not command and not pending
+                if preempted:
+                    state, pause_reason = "paused", "auto"
+                    db.execute("UPDATE transfer SET attempts=MAX(0,attempts-1) WHERE id=?", (tid,))
+                elif pending:
                     state, delay = "retry", min(300, 2 ** min(row["attempts"], 8))
                     unconfirmed = True
                     error = VaultError("send_unconfirmed", "Confirmação remota pendente.")
                 elif command and not unconfirmed:
                     state = command
+                    if command == "paused":
+                        pause_reason = "user"
                 elif error.code == "flood_wait":
                     state, delay = "retry", error.retry_after or 60
                     db.execute("UPDATE transfer SET attempts=attempts-1 WHERE id=?", (tid,))
                 elif error.code == "network" and row["attempts"] < self.config.attempts:
                     state, delay = "retry", min(300, 2 ** min(row["attempts"], 9))
                 db.execute(
-                    "UPDATE transfer SET state=?,error=?,retry_at=?,command=? WHERE id=?",
+                    "UPDATE transfer SET state=?,pause_reason=?,error=?,retry_at=?,command=? "
+                    "WHERE id=?",
                     (
                         state,
-                        None if command and not unconfirmed else error.code,
+                        pause_reason,
+                        None if (preempted or (command and not unconfirmed)) else error.code,
                         time.time() + delay if delay else 0,
                         command if unconfirmed else None,
                         tid,
@@ -519,13 +956,14 @@ class Transfers:
         volumes = []
         refs = []
         path = Path(row["path"])
-        self._set_stage(tid, "preparing", "Preparando arquivo", False)
+        if tid not in self._auto_resumed:
+            self._set_stage(tid, "preparing", "Preparando arquivo", False)
         with (
             tempfile.TemporaryDirectory(prefix="vaultgram-volume-") as work,
             os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src,
         ):
             first = os.fstat(src.fileno())
-            if not stat.S_ISREG(first.st_mode) or signature(first) != row["source_signature"]:
+            if not stat.S_ISREG(first.st_mode) or not same_source(first, row["source_signature"]):
                 raise VaultError("source_changed", "Origem alterada após o enfileiramento.")
             for index in range(count):
                 self._stop(tid)
@@ -538,6 +976,7 @@ class Transfers:
                 vol_hash = hashlib.sha256()
                 confirmed = previous is not None and previous["ref"] is not None
                 if not confirmed:
+                    self._yield_if_preempted(tid)
                     self._set_stage(
                         tid,
                         "preparing_volume",
@@ -556,7 +995,7 @@ class Transfers:
                             out.write(chunk)
                         remaining -= len(chunk)
                         self._stop(tid)
-                if signature(os.fstat(src.fileno())) != row["source_signature"]:
+                if not same_source(os.fstat(src.fileno()), row["source_signature"]):
                     raise VaultError("source_changed", "Origem alterada durante a leitura.")
                 sha = vol_hash.hexdigest()
                 if previous is not None and (size, sha) != (previous["size"], previous["sha256"]):
@@ -574,7 +1013,7 @@ class Transfers:
                                 "INSERT INTO volume VALUES(?,?,?,?,NULL)",
                                 (node_id, index, size, sha),
                             )
-                    control = self._control(tid, base, size)
+                    control = self._control(tid, base, size, self._td_priority(row))
                     if previous:
                         self._set_stage(
                             tid,
@@ -600,19 +1039,21 @@ class Transfers:
                     )
                     ref = self.remote.check(doc, caption, size)
                     partial.unlink()
-                with self.catalog.transaction() as db:
-                    db.execute(
-                        "UPDATE volume SET ref=? WHERE node_id=? AND idx=?",
-                        (encode(vars(ref)), node_id, index),
-                    )
-                    db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
-                    db.execute(
-                        "UPDATE transfer SET checkpoint=?,bytes_done=? WHERE id=?",
-                        (index + 1, base + size, tid),
-                    )
+                if not confirmed:
+                    with self.catalog.transaction() as db:
+                        db.execute(
+                            "UPDATE volume SET ref=? WHERE node_id=? AND idx=?",
+                            (encode(vars(ref)), node_id, index),
+                        )
+                        db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
+                        db.execute(
+                            "UPDATE transfer SET checkpoint=max(checkpoint,?),"
+                            "bytes_done=max(bytes_done,?),defer_count=0 WHERE id=?",
+                            (index + 1, base + size, tid),
+                        )
                 volumes.append(Volume(index, size, sha))
                 refs.append({"chat": ref.chat_id, "msg": ref.message_id, "uid": ref.unique_id})
-            if src.read(1) or signature(os.fstat(src.fileno())) != row["source_signature"]:
+            if src.read(1) or not same_source(os.fstat(src.fileno()), row["source_signature"]):
                 raise VaultError("source_changed", "Origem alterada durante o upload.")
         self._stop(tid)
         self._set_stage(tid, "publishing_manifest", "Publicando manifesto", False)
@@ -621,10 +1062,21 @@ class Transfers:
                 node_id, row["name"], total_size, digest.hexdigest(), limit, volumes, refs
             )
         )
-        manifest.update(parent=row["parent_id"], mime=row["mime"], created=row["created_at"])
+        manifest.update(
+            parent=row["parent_id"],
+            mime=row["mime"],
+            created=row["created_at"],
+            src_created_ns=row["source_created_at"],
+            src_modified_ns=row["source_modified_at"],
+        )
         validate_manifest(manifest, self.config.chat_id)
         self.remote.publish(
-            "manifest", node_id, manifest, TransferControl(ignore_progress, lambda: self._stop(tid))
+            "manifest",
+            node_id,
+            manifest,
+            TransferControl(
+                ignore_progress, lambda: self._stop(tid), priority=self._td_priority(row)
+            ),
         )
         self._set_stage(tid, "updating_catalog", "Atualizando catálogo", False)
         with self.catalog.transaction() as db:
@@ -635,6 +1087,38 @@ class Transfers:
             )
             self.catalog.record(db, "upload", [node_id])
 
+    @staticmethod
+    def _check_contained(row) -> None:
+        """Downloads de pasta: o caminho intermediário e o pai real permanecem na raiz escolhida."""
+        if row["dest_root"] is None:
+            return
+        root = Path(row["dest_root"])
+        dest = Path(row["path"])
+        try:
+            rel = dest.relative_to(root)
+        except ValueError:
+            raise VaultError(
+                "unsafe_destination", "O destino saiu do diretório escolhido."
+            ) from None
+        if not rel.parts:
+            raise VaultError("unsafe_destination", "O destino saiu do diretório escolhido.")
+        current = root
+        for part in rel.parts[:-1]:
+            current = current / part
+            try:
+                info = os.lstat(current)
+            except OSError:
+                raise VaultError(
+                    "unsafe_destination", "Diretório de destino ausente ou inválido."
+                ) from None
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise VaultError(
+                    "unsafe_destination", "O destino contém link simbólico ou não é diretório."
+                )
+        parent = Path(os.path.realpath(dest.parent))
+        if not parent.is_relative_to(os.path.realpath(root)):
+            raise VaultError("unsafe_destination", "O destino saiu do diretório escolhido.")
+
     def _partial(self, row) -> Path:
         dest = Path(row["path"])
         return dest.with_name(
@@ -643,7 +1127,9 @@ class Transfers:
 
     def _download(self, row) -> None:
         tid = row["id"]
-        self._set_stage(tid, "reading_manifest", "Consultando manifesto", False)
+        self._check_contained(row)
+        if tid not in self._auto_resumed:
+            self._set_stage(tid, "reading_manifest", "Consultando manifesto", False)
         manifest = json.loads(row["manifest"])
         validate_manifest(manifest, self.config.chat_id)
         dest = Path(row["path"])
@@ -684,7 +1170,7 @@ class Transfers:
                 start += 1
             out.truncate(base)
             for volume in volumes[start:]:
-                self._stop(tid)
+                self._yield_if_preempted(tid)
                 idx, size = volume["i"], volume["size"]
                 caption = build_caption(row["node_id"], idx, len(volumes), volume["sha256"])
                 ref = MessageRef(volume["chat"], volume["msg"], volume["uid"])
@@ -700,7 +1186,7 @@ class Transfers:
                     ref,
                     caption,
                     spool,
-                    self._control(tid, base, size),
+                    self._control(tid, base, size, self._td_priority(row)),
                 )
                 self._set_stage(
                     tid,
@@ -717,7 +1203,7 @@ class Transfers:
                 os.fsync(out.fileno())
                 with self.catalog.transaction() as db:
                     db.execute(
-                        "UPDATE transfer SET checkpoint=?,bytes_done=? WHERE id=?",
+                        "UPDATE transfer SET checkpoint=?,bytes_done=?,defer_count=0 WHERE id=?",
                         (idx + 1, base, tid),
                     )
             self._set_stage(tid, "verifying_sha256", "Verificando integridade SHA-256", False)
@@ -729,6 +1215,9 @@ class Transfers:
         self._publish_download(row, part, dest)
 
     def _publish_download(self, row, part: Path, dest: Path) -> None:
+        self._check_contained(row)
+        # O conteúdo já foi validado. Antes do link, `part` e `dest` são o mesmo inode.
+        restore_mtime(part, row["source_modified_at"])
         with self.catalog.transaction() as db:
             self._finish(db, row["id"])
             try:
@@ -768,4 +1257,8 @@ class Transfers:
         command = self._select(db, tid)["command"]
         if command:
             raise VaultError(command, "Transferência interrompida pelo usuário.")
-        db.execute("UPDATE transfer SET state='done',retry_at=0,command=NULL WHERE id=?", (tid,))
+        db.execute(
+            "UPDATE transfer SET state='done',pause_reason=NULL,priority=0,defer_count=0,"
+            "retry_at=0,command=NULL WHERE id=?",
+            (tid,),
+        )

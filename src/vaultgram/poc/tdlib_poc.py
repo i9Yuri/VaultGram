@@ -12,7 +12,9 @@ import json
 import os
 import secrets
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from vaultgram.poc.policy import Policy
@@ -74,7 +76,9 @@ class TdRequestError(RuntimeError):
 
 
 class Td:
-    """Cliente TDLib síncrono mínimo sobre a interface JSON."""
+    """Cliente TDLib multiplexado sobre a interface JSON."""
+
+    multiplexed = True
 
     def __init__(self, backend=None, policy: Policy | None = None) -> None:
         os.umask(0o077)  # tudo que o TDLib criar nasce sem acesso para grupo/outros
@@ -87,6 +91,7 @@ class Td:
         )
         self.cid = self._td.td_create_client_id()
         self._n = 0
+        self._init_sync_state()
         self.conn_state = "desconhecido"
         self.updates: list[dict] = []
         self.files: dict[int, dict] = {}
@@ -96,50 +101,154 @@ class Td:
         # O TDLib fica mudo (nem authorizationStateWaitTdlibParameters) até a 1ª requisição.
         self._send({"@type": "getOption", "name": "version"})
 
+    def _init_sync_state(self) -> None:
+        if hasattr(self, "_io_lock"):
+            return
+        self._io_lock = threading.RLock()
+        self._cond = threading.Condition(self._io_lock)
+        self._pumping = False
+        self._pending: dict[str, dict] = {}
+        self._waiters: set[str] = set()
+        self._file_queues: dict[int, deque[dict]] = {}
+        self._file_observers: dict[int, object] = {}
+        self._latest_files: dict[int, dict] = {}
+        if not hasattr(self, "policy"):
+            self.policy = Policy()
+        if not hasattr(self, "files"):
+            self.files = {}
+        if not hasattr(self, "file_events"):
+            self.file_events = []
+        if not hasattr(self, "progress_observer"):
+            self.progress_observer = None
+        if not hasattr(self, "retain_file_events"):
+            self.retain_file_events = True
+
     def _send(self, req: dict) -> str:
-        self.policy.check(req)
-        self._n += 1
-        extra = str(self._n)
-        self._td.td_send(self.cid, json.dumps({**req, "@extra": extra}).encode())
-        return extra
+        with self._io_lock:
+            self.policy.check(req)
+            self._n += 1
+            extra = str(self._n)
+            self._td.td_send(self.cid, json.dumps({**req, "@extra": extra}).encode())
+            return extra
 
     def _recv(self, timeout: float = 1.0) -> dict | None:
         raw = self._td.td_receive(timeout)
         return json.loads(raw) if raw else None
 
+    def _pump_once(self, timeout: float) -> None:
+        """Executa no máximo uma leitura `td_receive` por vez e distribui para quem aguarda."""
+        if self._pumping:
+            self._cond.wait(timeout)
+            return
+        self._pumping = True
+        self._io_lock.release()
+        try:
+            msg = self._recv(timeout)
+        finally:
+            self._io_lock.acquire()
+            self._pumping = False
+        if msg is not None:
+            extra = msg.get("@extra")
+            if extra is not None and extra in self._waiters:
+                self._pending[extra] = msg
+            else:
+                self._on_update(msg)
+        self._cond.notify_all()
+
     def call(self, req: dict, timeout: float = TIMEOUT, *, check=None) -> dict:
         if check is not None:
             check()
-        extra = self._send(req)
         end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            if check is not None:
-                check()
-            msg = self._recv(0.2) if check is not None else self._recv()
-            if msg is None:
-                continue
-            if msg.get("@extra") == extra:
-                if msg["@type"] == "error":
-                    raise TdRequestError(req["@type"], msg["code"], msg["message"])
-                self.policy.harvest(msg)
-                return msg
-            self._on_update(msg)
-        raise TimeoutError(req["@type"])
+        with self._io_lock:
+            extra = self._send(req)
+            self._waiters.add(extra)
+            try:
+                while True:
+                    if check is not None:
+                        self._io_lock.release()
+                        try:
+                            check()
+                        finally:
+                            self._io_lock.acquire()
+                    if extra in self._pending:
+                        msg = self._pending.pop(extra)
+                        if msg["@type"] == "error":
+                            raise TdRequestError(req["@type"], msg["code"], msg["message"])
+                        self.policy.harvest(msg)
+                        return msg
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(req["@type"])
+                    step = min(0.1 if check is not None else 0.2, remaining)
+                    self._pump_once(step)
+            finally:
+                self._waiters.discard(extra)
+                self._pending.pop(extra, None)
+
+    def watch_file(self, file_id: int, observer=None):
+        """Registra fila/observador por `file_id` para múltiplos uploads/downloads simultâneos."""
+        with self._io_lock:
+            queue = self._file_queues.setdefault(file_id, deque())
+            if observer is not None:
+                self._file_observers[file_id] = observer
+            if (latest := self._latest_files.pop(file_id, None)) is not None:
+                queue.append(latest)
+
+        def release() -> None:
+            with self._io_lock:
+                self._file_queues.pop(file_id, None)
+                self._file_observers.pop(file_id, None)
+                self._latest_files.pop(file_id, None)
+
+        return release
+
+    def wait_file(self, file_id: int, predicate, timeout: float = TIMEOUT, *, check=None):
+        """Aguarda atualização de um `file_id` específico sem consumir eventos de outros arquivos."""
+        end = time.monotonic() + timeout
+        with self._io_lock:
+            queue = self._file_queues.setdefault(file_id, deque())
+            if (latest := self._latest_files.pop(file_id, None)) is not None:
+                queue.append(latest)
+            while True:
+                if check is not None:
+                    self._io_lock.release()
+                    try:
+                        check()
+                    finally:
+                        self._io_lock.acquire()
+                while queue:
+                    file_info = queue.popleft()
+                    result = predicate(file_info)
+                    if result is not None:
+                        return result
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("wait_file")
+                step = min(0.1 if check is not None else 0.2, remaining)
+                self._pump_once(step)
 
     def _track(self, msg: dict) -> None:
         if msg["@type"] == "updateConnectionState":
             self.conn_state = msg["state"]["@type"]
         if msg["@type"] == "updateFile":
             f = msg["file"]
+            fid = f["id"]
+            if (queue := self._file_queues.get(fid)) is not None:
+                queue.append(f)
+            else:
+                self._latest_files[fid] = f
+            observer = self._file_observers.get(fid)
+            if observer is not None:
+                observer(f)
             if not self.retain_file_events:
-                if self.progress_observer is not None and f["id"] in self.policy.allowed_files:
+                if self.progress_observer is not None and fid in self.policy.allowed_files:
                     self.progress_observer(f)
                 return
-            self.files[f["id"]] = f
+            self.files[fid] = f
             self.file_events.append(
                 {
                     "t": time.monotonic(),
-                    "id": f["id"],
+                    "id": fid,
                     "size": f.get("size", 0),
                     "up": f.get("remote", {}).get("uploaded_size", 0),
                     "down": f.get("local", {}).get("downloaded_size", 0),
@@ -164,21 +273,31 @@ class Td:
 
     def pump_until(self, predicate, timeout: float = TIMEOUT, *, check=None):
         """Processa eventos (primeiro o backlog) até predicate(evento) devolver não-None."""
+        self._init_sync_state()
         end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            if check is not None:
-                check()
-            if self.updates:
-                msg = self.updates.pop(0)
-            else:
-                msg = self._recv(0.2) if check is not None else self._recv()
-                if msg is None or not self._keep(msg):
-                    continue
-                self._track(msg)
-            result = predicate(msg)
-            if result is not None:
-                return result
-        raise TimeoutError("pump_until")
+        seen: set[int] = set()
+        with self._io_lock:
+            while True:
+                if check is not None:
+                    self._io_lock.release()
+                    try:
+                        check()
+                    finally:
+                        self._io_lock.acquire()
+                for index, msg in enumerate(self.updates):
+                    marker = id(msg)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    result = predicate(msg)
+                    if result is not None:
+                        del self.updates[index]
+                        return result
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("pump_until")
+                step = min(0.1 if check is not None else 0.2, remaining)
+                self._pump_once(step)
 
     def close(self) -> None:
         """Fecha o cliente e espera o flush do banco (necessário para persistir a sessão)."""

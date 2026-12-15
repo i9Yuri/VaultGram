@@ -22,6 +22,7 @@ class TransferControl:
     check: Callable[[], None]
     before_publish: Callable[[], None] = lambda: None
     publication_failed: Callable[[], None] = lambda: None
+    priority: int = 16
 
     def __call__(self, done: int, total: int) -> None:
         self.report(done, total)
@@ -49,6 +50,7 @@ class Config:
     volume_size: int = MAX_VOLUME
     concurrency: int = 1
     attempts: int = 5
+    queue_mode: Literal["smart", "fifo"] = "smart"
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,9 @@ class Node:
     created_at: int
     modified_at: int
     opened_at: int | None
+    # Instantes do arquivo de origem (ns UTC). None = desconhecido ou indisponível.
+    source_created_at: int | None = None
+    source_modified_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +99,9 @@ class TransferStatus:
     stage: str = ""
     stage_detail: str = ""
     stage_determinate: bool = True
+    pause_reason: str | None = None
+    priority: int = 0
+    auto_resumed: bool = False
 
 
 @dataclass(frozen=True)

@@ -87,6 +87,7 @@ class DesktopController(QObject):
         self._requires_recovery = False
         self.ready = False
         self.command_busy = False
+        self._queue_mode = "smart"
         self._timer = QTimer(self)
         self._timer.setInterval(650)
         self._timer.timeout.connect(self.poll)
@@ -110,9 +111,10 @@ class DesktopController(QObject):
         if not self.ready and not self._closing.is_set():
             self.session_changed.emit("connecting", text)
 
-    def connect_session(self, concurrency: int) -> None:
+    def connect_session(self, concurrency: int, queue_mode: str = "smart") -> None:
         if self._network_busy or self.ready or self._closing.is_set():
             return
+        self._queue_mode = "fifo" if queue_mode == "fifo" else "smart"
         self._network_busy = True
         self.session_changed.emit("connecting", "Abrindo a sessão do Telegram…")
 
@@ -120,6 +122,7 @@ class DesktopController(QObject):
             self._session = self._factory(concurrency, self._connection_report.emit)
             try:
                 self._service = self._session.__enter__()
+                self._service.set_queue_mode(self._queue_mode)
             except BaseException:
                 self._session = None
                 raise
@@ -153,9 +156,11 @@ class DesktopController(QObject):
 
         self._submit(self._network, open_session, connected)
 
-    def reconnect_session(self, concurrency: int) -> None:
+    def reconnect_session(self, concurrency: int, queue_mode: str | None = None) -> None:
+        if queue_mode is not None:
+            self._queue_mode = "fifo" if queue_mode == "fifo" else "smart"
         if not self.ready:
-            self.connect_session(concurrency)
+            self.connect_session(concurrency, self._queue_mode)
             return
         if self._network_busy or self._closing.is_set():
             self.activity.emit("Aguarde a operação de rede atual antes de reconectar.")
@@ -175,7 +180,7 @@ class DesktopController(QObject):
             if (exc := result.exception()) is not None:
                 self.session_changed.emit(*self._error(exc))
                 return
-            self.connect_session(concurrency)
+            self.connect_session(concurrency, self._queue_mode)
 
         self._submit(self._local, lambda: None, drained)
 
@@ -324,6 +329,23 @@ class DesktopController(QObject):
             callback=self._batch_result,
         )
 
+    def download_tree(self, node_ids: tuple[str, ...], directory: Path) -> None:
+        def enqueue():
+            try:
+                self._service.enqueue_tree_download(list(node_ids), directory)
+            except (VaultError, OSError) as exc:
+                return [f"{directory.name} — {self._error(exc)[1]}"]
+            return []
+
+        self._command(enqueue, "", callback=self._batch_result)
+
+    def set_queue_mode(self, mode: str) -> None:
+        normalized = "fifo" if mode == "fifo" else "smart"
+        self._queue_mode = normalized
+        if self.ready and self._service is not None and not self._closing.is_set():
+            self._service.set_queue_mode(normalized)
+            self.poll()
+
     def transfer_command(self, command: str, ids: tuple[int, ...]) -> None:
         if not self.mutations_allowed or self.command_busy or self._closing.is_set():
             return
@@ -333,6 +355,7 @@ class DesktopController(QObject):
                 "pause": self._service.pause,
                 "resume": self._service.resume,
                 "cancel": self._service.cancel,
+                "prioritize": self._service.prioritize,
             }[command]
             for tid in ids:
                 operation(tid)
@@ -344,6 +367,7 @@ class DesktopController(QObject):
                 "pause": "Solicitando a pausa…",
                 "resume": "Solicitando a retomada…",
                 "cancel": "Solicitando o cancelamento…",
+                "prioritize": "Priorizando transferência…",
             }[command]
         )
 
@@ -389,7 +413,9 @@ class DesktopController(QObject):
                 self.catalog_changed.emit()
             self._done_uploads = uploads
             self._eligible = any(
-                s.state == "queued" or (s.state == "retry" and s.next_retry_at <= time())
+                s.state == "queued"
+                or (s.state == "retry" and s.next_retry_at <= time())
+                or (s.state == "paused" and s.pause_reason == "auto")
                 for s in progress.transfers
             )
             if self._eligible or self._needs_sync or progress.pending_changes:

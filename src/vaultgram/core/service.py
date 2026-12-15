@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
+from typing import Literal
 
 from .catalog import Catalog, encode
 from .contracts import (
@@ -37,6 +38,7 @@ class VaultService:
             or not 1 <= config.concurrency <= 4
             or type(config.attempts) is not int
             or not 1 <= config.attempts <= 20
+            or config.queue_mode not in {"smart", "fifo"}
         ):
             raise VaultError("config", "Configuração de armazenamento inválida.")
         self.config = config
@@ -121,6 +123,10 @@ class VaultService:
     def enqueue_download(self, node_id: str, dest: Path) -> int:
         return self._transfers.enqueue_download(node_id, dest)
 
+    def enqueue_tree_download(self, node_ids: list[str], dest_dir: Path) -> list[int]:
+        """Baixa arquivos e pastas (recursivamente) para `dest_dir`, preservando a hierarquia."""
+        return self._transfers.enqueue_tree_download(node_ids, dest_dir)
+
     def transfer(self, tid: int) -> TransferStatus:
         return self._transfers.status(tid)
 
@@ -138,6 +144,15 @@ class VaultService:
 
     def cancel(self, tid: int) -> None:
         self._transfers.command(tid, "cancelled")
+
+    def prioritize(self, tid: int) -> None:
+        self._transfers.prioritize(tid)
+
+    def set_queue_mode(self, mode: Literal["smart", "fifo"]) -> None:
+        self._transfers.set_queue_mode(mode)
+
+    def queue_mode(self) -> str:
+        return self._transfers.queue_mode()
 
     def run_ready(self, stop_requested: Callable[[], bool] | None = None) -> list[TransferStatus]:
         with self._service_lock:

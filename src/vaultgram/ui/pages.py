@@ -44,6 +44,7 @@ from .models import (
     format_percent,
     human_bytes,
     human_eta,
+    original_date_text,
 )
 from .widgets import button, label, row
 
@@ -77,17 +78,28 @@ class DetailsPanel(QWidget):
         self.name = label("Selecione um arquivo ou pasta", "subhead", wrap=True)
         self.stack.addWidget(self.name)
         self.fields = {}
+        self.groups = {}
         for key, text in (
             ("type", "Tipo"),
             ("size", "Tamanho"),
             ("location", "Localização"),
-            ("modified", "Modificado"),
-            ("created", "Criado"),
+            ("group_original", "Informações do arquivo original"),
+            ("source_created", "Criado em"),
+            ("source_modified", "Modificado em"),
+            ("group_vault", "Informações do VaultGram"),
+            ("added", "Adicionado em"),
+            ("changed", "Última alteração"),
             ("opened", "Último acesso"),
             ("volumes", "Volumes"),
             ("integrity", "Integridade conhecida"),
             ("sha", "SHA-256"),
         ):
+            if key.startswith("group_"):
+                heading = label(text, "subhead", wrap=True)
+                self.stack.addSpacing(12)
+                self.stack.addWidget(heading)
+                self.groups[key] = heading
+                continue
             title = label(text, "muted")
             if key == "sha":
                 value = QPlainTextEdit()
@@ -116,6 +128,8 @@ class DetailsPanel(QWidget):
         for title, value in self.fields.values():
             title.hide()
             value.hide()
+        for heading in self.groups.values():
+            heading.hide()
         self.copy.hide()
 
     def show_node(self, node, parents, facts) -> None:
@@ -127,12 +141,21 @@ class DetailsPanel(QWidget):
         elif node.sha256:
             integrity = "SHA-256 registrado no manifesto"
         self.name.setText(node.name)
+        is_file = node.kind == "file"
+        self.groups["group_original"].setVisible(is_file)
+        self.groups["group_vault"].show()
         data = {
             "type": file_type(node),
             "size": human_bytes(node.size),
             "location": location,
-            "modified": date_text(node.modified_at),
-            "created": date_text(node.created_at),
+            "source_created": original_date_text(node.source_created_at, "Indisponível")
+            if is_file
+            else "",
+            "source_modified": original_date_text(node.source_modified_at, "Desconhecido")
+            if is_file
+            else "",
+            "added": date_text(node.created_at),
+            "changed": date_text(node.modified_at),
             "opened": date_text(node.opened_at),
             "volumes": str(count) if count is not None else "—",
             "integrity": integrity,
@@ -179,6 +202,9 @@ class TransferPage(QWidget):
             self.tabs.addTab(group)
         self.tabs.setCurrentIndex(0)
         self.tabs.currentChanged.connect(self._tab_changed)
+        self.prioritize_button = button(
+            "Priorizar transferência", lambda: self._command("prioritize")
+        )
         self.pause_button = button("Pausar", lambda: self._command("pause"))
         self.resume_button = button("Retomar", lambda: self._command("resume"))
         self.cancel_button = button("Cancelar", lambda: self._command("cancel"))
@@ -206,7 +232,12 @@ class TransferPage(QWidget):
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         bar = row(self.tabs)
         bar.addStretch()
-        for action in (self.pause_button, self.resume_button, self.cancel_button):
+        for action in (
+            self.prioritize_button,
+            self.pause_button,
+            self.resume_button,
+            self.cancel_button,
+        ):
             bar.addWidget(action)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -217,6 +248,7 @@ class TransferPage(QWidget):
         layout.addWidget(self.table, 1)
         layout.addWidget(self.empty, 1)
         self._busy = False
+        self._failed_seen = None
         self._update_actions()
         self._visibility()
 
@@ -247,6 +279,7 @@ class TransferPage(QWidget):
 
     def _update_actions(self, *_):
         states = {s.state for s in self.selected() if s.error != "interrupt_unconfirmed"}
+        self.prioritize_button.setEnabled(not self._busy and bool(self._eligible_ids("prioritize")))
         self.pause_button.setEnabled(not self._busy and bool(self._eligible_ids("pause")))
         self.resume_button.setEnabled(not self._busy and bool(self._eligible_ids("resume")))
         self.resume_button.setText(
@@ -255,16 +288,22 @@ class TransferPage(QWidget):
         self.cancel_button.setEnabled(not self._busy and bool(self._eligible_ids("cancel")))
 
     def _eligible_ids(self, name: str):
-        eligible = {
-            "pause": {"queued", "running", "retry"},
-            "resume": {"paused", "failed", "retry"},
-            "cancel": (ACTIVE | {"failed"}) - {"cancelling"},
-        }[name]
-        return tuple(
-            s.id
-            for s in self.selected()
-            if s.state in eligible and s.error != "interrupt_unconfirmed"
-        )
+        def allowed(s) -> bool:
+            if s.error == "interrupt_unconfirmed":
+                return False
+            if name == "prioritize":
+                return s.state in {"queued", "retry"} or (
+                    s.state == "paused" and s.pause_reason == "auto"
+                )
+            if name == "pause":
+                return s.state in {"queued", "running", "retry"} or (
+                    s.state == "paused" and s.pause_reason == "auto"
+                )
+            if name == "resume":
+                return s.state in {"paused", "failed", "retry"}
+            return s.state in (ACTIVE | {"failed"}) - {"cancelling"}
+
+        return tuple(s.id for s in self.selected() if allowed(s))
 
     def _command(self, name: str):
         ids = self._eligible_ids(name)
@@ -276,11 +315,24 @@ class TransferPage(QWidget):
         active_items = [s for s in progress.transfers if s.state in ACTIVE]
         active = len(active_items)
         self.tabs.setTabText(0, f"Em andamento ({active})" if active else "Em andamento")
+        failed = {s.id for s in progress.transfers if s.state == "failed"}
+        new_failures = failed - (self._failed_seen if self._failed_seen is not None else failed)
+        self._failed_seen = failed
+        if new_failures and self.tabs.currentIndex() == 0:
+            # Uma falha nunca deve sumir da vista atual sem aviso: abre onde ela está registrada.
+            self.tabs.setCurrentIndex(2)
         label_text = "Fila sem itens ativos"
         if active:
             running_count = sum(1 for s in active_items if s.state == "running")
             queued_count = sum(1 for s in active_items if s.state in {"queued", "retry"})
-            paused_count = sum(1 for s in active_items if s.state in {"paused", "pausing"})
+            auto_paused_count = sum(
+                1 for s in active_items if s.state == "paused" and s.pause_reason == "auto"
+            )
+            paused_count = sum(
+                1
+                for s in active_items
+                if (s.state == "paused" and s.pause_reason != "auto") or s.state == "pausing"
+            )
             cancelling_count = sum(1 for s in active_items if s.state == "cancelling")
             counts = []
             if running_count:
@@ -292,6 +344,12 @@ class TransferPage(QWidget):
                     "1 aguardando na fila"
                     if queued_count == 1
                     else f"{queued_count} aguardando na fila"
+                )
+            if auto_paused_count:
+                counts.append(
+                    "1 pausada automaticamente"
+                    if auto_paused_count == 1
+                    else f"{auto_paused_count} pausadas automaticamente"
                 )
             if paused_count:
                 counts.append("1 pausada" if paused_count == 1 else f"{paused_count} pausadas")
@@ -382,6 +440,10 @@ class _DrawerRow(QWidget):
         self.bar.setFixedHeight(6)
         self.bar.setMinimumWidth(110)
 
+        self.prioritize_button = button(
+            "Priorizar", lambda: self.command.emit("prioritize", (self.transfer_id,))
+        )
+        self.prioritize_button.setToolTip("Priorizar transferência")
         self.pause_button = button(
             "Pausar", lambda: self.command.emit("pause", (self.transfer_id,))
         )
@@ -391,7 +453,12 @@ class _DrawerRow(QWidget):
         self.cancel_button = button(
             "Cancelar", lambda: self.command.emit("cancel", (self.transfer_id,))
         )
-        for btn in (self.pause_button, self.resume_button, self.cancel_button):
+        for btn in (
+            self.prioritize_button,
+            self.pause_button,
+            self.resume_button,
+            self.cancel_button,
+        ):
             btn.setMinimumHeight(26)
 
         info = QVBoxLayout()
@@ -408,6 +475,7 @@ class _DrawerRow(QWidget):
         outer = row(spacing=10)
         outer.setContentsMargins(14, 8, 14, 8)
         outer.addLayout(info, 1)
+        outer.addWidget(self.prioritize_button)
         outer.addWidget(self.pause_button)
         outer.addWidget(self.resume_button)
         outer.addWidget(self.cancel_button)
@@ -442,10 +510,16 @@ class _DrawerRow(QWidget):
         indeterminate = status.state == "running" and not status.stage_determinate
         if status.state == "running" and status.stage_detail:
             stage_text = status.stage_detail
+        elif status.state == "paused" and status.pause_reason == "auto":
+            stage_text = "Pausada automaticamente"
+            if status.priority > 0:
+                stage_text += " · Priorizada"
         elif status.state == "retry" and status.error == "send_unconfirmed":
             stage_text = "Aguardando confirmação do Telegram"
         else:
             stage_text = STATES.get(status.state, status.state)
+            if status.priority > 0 and status.state in {"queued", "retry"}:
+                stage_text += " · Priorizada"
         self.stage.setText(stage_text)
 
         if indeterminate:
@@ -463,11 +537,28 @@ class _DrawerRow(QWidget):
             self.metrics.setText(" · ".join(parts))
 
         blocked = status.error == "interrupt_unconfirmed"
-        can_pause = not busy and not blocked and status.state in {"queued", "running", "retry"}
+        can_prioritize = (
+            not busy
+            and not blocked
+            and (
+                status.state in {"queued", "retry"}
+                or (status.state == "paused" and status.pause_reason == "auto")
+            )
+        )
+        can_pause = (
+            not busy
+            and not blocked
+            and (
+                status.state in {"queued", "running", "retry"}
+                or (status.state == "paused" and status.pause_reason == "auto")
+            )
+        )
         can_resume = not busy and not blocked and status.state in {"paused", "retry"}
         can_cancel = (
             not busy and not blocked and status.state in (ACTIVE | {"failed"}) - {"cancelling"}
         )
+        self.prioritize_button.setVisible(can_prioritize)
+        self.prioritize_button.setEnabled(can_prioritize)
         self.pause_button.setVisible(can_pause)
         self.pause_button.setEnabled(can_pause)
         self.resume_button.setVisible(can_resume)
@@ -645,7 +736,14 @@ class TransferDrawer(QWidget):
 
         running_count = sum(1 for s in items if s.state == "running")
         queued_count = sum(1 for s in items if s.state in {"queued", "retry"})
-        paused_count = sum(1 for s in items if s.state in {"paused", "pausing"})
+        auto_paused_count = sum(
+            1 for s in items if s.state == "paused" and s.pause_reason == "auto"
+        )
+        paused_count = sum(
+            1
+            for s in items
+            if (s.state == "paused" and s.pause_reason != "auto") or s.state == "pausing"
+        )
         label_parts = [
             f"{len(items)} não finalizada" if len(items) == 1 else f"{len(items)} não finalizadas"
         ]
@@ -655,8 +753,14 @@ class TransferDrawer(QWidget):
             )
             if stage:
                 label_parts.append(stage)
-        elif paused_count and not queued_count:
+        elif paused_count and not queued_count and not auto_paused_count:
             label_parts.append("Pausada" if paused_count == 1 else f"{paused_count} pausadas")
+        elif auto_paused_count and not queued_count and not paused_count:
+            label_parts.append(
+                "Pausada automaticamente"
+                if auto_paused_count == 1
+                else f"{auto_paused_count} pausadas automaticamente"
+            )
         elif queued_count:
             label_parts.append("Aguardando na fila")
 
@@ -679,6 +783,7 @@ class TransferDrawer(QWidget):
 class SettingsPage(QWidget):
     theme_changed = Signal(str)
     view_changed = Signal(str)
+    queue_mode_changed = Signal(str)
     reconnect = Signal()
     recovery = Signal()
 
@@ -708,6 +813,13 @@ class SettingsPage(QWidget):
         self.concurrency.valueChanged.connect(
             lambda value: self.settings.setValue("concurrency", value)
         )
+        self.queue_mode = QComboBox()
+        self.queue_mode.addItem("Fila inteligente", "smart")
+        self.queue_mode.addItem("Ordem de chegada", "fifo")
+        self.queue_mode.setCurrentIndex(
+            max(0, self.queue_mode.findData(queue_mode_preference(settings)))
+        )
+        self.queue_mode.currentIndexChanged.connect(self._queue_mode_changed)
         self.notifications = QCheckBox("Avisar ao terminar um download")
         self.notifications.setChecked(settings.value("notifications", True, type=bool))
         self.notifications.toggled.connect(
@@ -743,6 +855,11 @@ class SettingsPage(QWidget):
             "Salvar downloads em",
             row(self.download_folder, button("Alterar", self._choose_download_folder)),
         )
+        transfer.addRow("Escalonamento da fila", self.queue_mode)
+        transfer.addRow(
+            "",
+            label("Prioriza arquivos pequenos sem descartar progresso.", "muted", wrap=True),
+        )
         transfer.addRow("Trabalhadores da fila", self.concurrency)
         transfer.addRow(
             "",
@@ -777,6 +894,16 @@ class SettingsPage(QWidget):
 
     def _view_changed(self):
         self.view_changed.emit(self.view.currentData())
+
+    def _queue_mode_changed(self):
+        mode = self.queue_mode.currentData()
+        self.settings.setValue("queue_mode", mode)
+        self.queue_mode_changed.emit(mode)
+
+
+def queue_mode_preference(settings: QSettings) -> str:
+    value = settings.value("queue_mode", "smart", type=str)
+    return "fifo" if value == "fifo" else "smart"
 
 
 def concurrency_preference(settings: QSettings) -> int:

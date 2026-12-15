@@ -49,7 +49,10 @@ def test_pause_upload_before_volume_confirms_and_resume_after_restart(tmp_path):
     remote.block_send = True
     database = tmp_path / "vault.db"
     original = write_source(tmp_path)
-    with vault(database, remote) as svc, ThreadPoolExecutor(max_workers=1) as pool:
+    with (
+        vault(database, remote, queue_mode="fifo") as svc,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
         up = svc.enqueue_upload(original)
         worker = pool.submit(svc.run_ready)
         try:
@@ -83,7 +86,10 @@ def test_cancel_active_and_queued_jobs_does_not_block_other_items(tmp_path, dire
     queued_path = tmp_path / "skipped.bin"
     queued_path.write_bytes(b"skip")
     dest = tmp_path / "destination.bin"
-    with vault(database, remote) as svc, ThreadPoolExecutor(max_workers=1) as pool:
+    with (
+        vault(database, remote, queue_mode="fifo") as svc,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
         if direction == "up":
             remote.block_send = True
             target = svc.enqueue_upload(source)
@@ -244,7 +250,10 @@ def test_pause_download_reuses_verified_volume_after_restart(tmp_path):
                 remote.slow(progress)
         original_download(ref, caption, dest, progress)
 
-    with vault(database, remote) as svc, ThreadPoolExecutor(max_workers=1) as pool:
+    with (
+        vault(database, remote, queue_mode="fifo") as svc,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
         up = svc.enqueue_upload(source)
         svc.run_ready()
         down = svc.enqueue_download(svc.transfer(up).node_id, destination)
@@ -412,7 +421,7 @@ def test_interrupted_publication_is_reconciled_without_resending_or_blocking_que
     following = tmp_path / "following.bin"
     following.write_bytes(b"hello")
     send = remote.send
-    with vault(db, remote) as svc:
+    with vault(db, remote, queue_mode="fifo") as svc:
         transfer = svc.enqueue_upload(src)
         next_id = svc.enqueue_upload(following)
 
@@ -425,7 +434,7 @@ def test_interrupted_publication_is_reconciled_without_resending_or_blocking_que
         with pytest.raises(Crash):
             svc.run_ready()
 
-    with vault(db, remote) as svc:
+    with vault(db, remote, queue_mode="fifo") as svc:
         remote.send = send
         assert svc.transfer(transfer).state == "retry"
         svc.run_ready()

@@ -52,6 +52,7 @@ from .pages import (
     TransferPage,
     concurrency_preference,
     downloads_path,
+    queue_mode_preference,
 )
 from .theme import apply_theme
 from .widgets import (
@@ -450,6 +451,7 @@ class VaultWindow(QMainWindow):
         self.details_panel.dismiss.connect(lambda: self.details_button.click())
         self.settings_page.theme_changed.connect(self._apply_theme)
         self.settings_page.view_changed.connect(self.set_view)
+        self.settings_page.queue_mode_changed.connect(self.controller.set_queue_mode)
         self.settings_page.reconnect.connect(self._reconnect)
         self.settings_page.recovery.connect(self._recover)
         QApplication.instance().styleHints().colorSchemeChanged.connect(self._system_theme)
@@ -808,7 +810,7 @@ class VaultWindow(QMainWindow):
     def _selection_changed(self, *_):
         nodes = self._selected()
         usable = self.controller.mutations_allowed and not self.controller.command_busy
-        files = bool(nodes) and all(node.kind == "file" for node in nodes)
+        files = bool(nodes)  # arquivos e pastas podem ser baixados
         trash = self.route.page == "trash"
         visible = bool(nodes)
         for widget in (self.download_button, self.move_button, self.favorite_button):
@@ -1038,9 +1040,15 @@ class VaultWindow(QMainWindow):
             self._download_nodes(self._selected())
 
     def _download_nodes(self, nodes):
-        if not self.controller.mutations_allowed or self.controller.command_busy:
+        if not nodes or not self.controller.mutations_allowed or self.controller.command_busy:
             return
         root = downloads_path(self.settings)
+        if any(node.kind == "folder" for node in nodes):
+            # Um único diálogo por operação; a hierarquia é recriada dentro do destino.
+            directory = QFileDialog.getExistingDirectory(self, "Destino do download", root)
+            if directory:
+                self.controller.download_tree(tuple(node.id for node in nodes), Path(directory))
+            return
         if len(nodes) == 1:
             node = nodes[0]
             path, _ = QFileDialog.getSaveFileName(
@@ -1092,7 +1100,9 @@ class VaultWindow(QMainWindow):
         return dialog.exec() == QMessageBox.StandardButton.Yes
 
     def _reconnect(self):
-        self.controller.reconnect_session(concurrency_preference(self.settings))
+        self.controller.reconnect_session(
+            concurrency_preference(self.settings), queue_mode_preference(self.settings)
+        )
 
     def _session(self, state, message):
         was_opening = self._session_state == "connecting"

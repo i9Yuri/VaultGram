@@ -37,61 +37,97 @@ PUBLICATION_TIMEOUT = 20
 class VaultTestPolicy(Policy):
     def __init__(self, chat_id: int):
         super().__init__(allowed_chats={chat_id})
+        self._lock = RLock()
         self.group_id: int | None = None
-        self.preliminary_path: str | None = None
-        self.preliminary_id: int | None = None
-        self.download_id: int | None = None
+        self.preliminary_paths: set[str] = set()
+        self.preliminary_ids: set[int] = set()
+        self.download_ids: set[int] = set()
+
+    @property
+    def preliminary_path(self) -> str | None:
+        with self._lock:
+            return next(iter(self.preliminary_paths), None)
+
+    @preliminary_path.setter
+    def preliminary_path(self, value: str | None) -> None:
+        with self._lock:
+            self.preliminary_paths.clear()
+            if value is not None:
+                self.preliminary_paths.add(value)
+
+    @property
+    def preliminary_id(self) -> int | None:
+        with self._lock:
+            return next(iter(self.preliminary_ids), None)
+
+    @preliminary_id.setter
+    def preliminary_id(self, value: int | None) -> None:
+        with self._lock:
+            self.preliminary_ids.clear()
+            if value is not None:
+                self.preliminary_ids.add(value)
+
+    @property
+    def download_id(self) -> int | None:
+        with self._lock:
+            return next(iter(self.download_ids), None)
+
+    @download_id.setter
+    def download_id(self, value: int | None) -> None:
+        with self._lock:
+            self.download_ids.clear()
+            if value is not None:
+                self.download_ids.add(value)
 
     def check(self, req: dict) -> None:
         kind = req["@type"]
-        if (
-            kind == "preliminaryUploadFile"
-            and self.preliminary_path
-            and req
-            == {
-                "@type": kind,
-                "file": {"@type": "inputFileLocal", "path": self.preliminary_path},
-                "file_type": {"@type": "fileTypeDocument"},
-                "priority": 16,
-            }
-        ):
-            return
-        if (
-            kind == "cancelPreliminaryUploadFile"
-            and self.preliminary_id
-            and req
-            == {
-                "@type": kind,
-                "file_id": self.preliminary_id,
-            }
-        ):
-            return
-        if (
-            kind == "cancelDownloadFile"
-            and self.download_id
-            and self.download_id in self.allowed_files
-            and req == {"@type": kind, "file_id": self.download_id, "only_if_pending": False}
-        ):
-            return
-        if (
-            kind == "getRemoteFile"
-            or (
-                kind == "getSupergroup"
-                and (self.group_id is None or req.get("supergroup_id") != self.group_id)
-            )
-            or (
-                kind == "sendMessage"
-                and (req.get("input_message_content", {}).get("@type") != "inputMessageDocument")
-            )
-        ):
-            raise Forbidden("Operação fora do perfil VaultGram Test.")
-        if kind == "sendMessage":
-            file = req["input_message_content"].get("document", {}).get("document", {})
-            if file.get("@type") == "inputFileId" and (
-                self.preliminary_id is None or file.get("id") != self.preliminary_id
+        with self._lock:
+            if (
+                kind == "preliminaryUploadFile"
+                and set(req) == {"@type", "file", "file_type", "priority"}
+                and req.get("file", {}).get("@type") == "inputFileLocal"
+                and req["file"].get("path") in self.preliminary_paths
+                and req.get("file_type") == {"@type": "fileTypeDocument"}
+                and type(req.get("priority")) is int
+                and 1 <= req["priority"] <= 32
             ):
-                raise Forbidden("Arquivo preliminar não pertence à operação ativa.")
-        super().check(req)
+                return
+            if (
+                kind == "cancelPreliminaryUploadFile"
+                and set(req) == {"@type", "file_id"}
+                and req.get("file_id") in self.preliminary_ids
+            ):
+                return
+            if (
+                kind == "cancelDownloadFile"
+                and set(req) == {"@type", "file_id", "only_if_pending"}
+                and req.get("file_id") in self.download_ids
+                and req.get("file_id") in self.allowed_files
+                and req.get("only_if_pending") is False
+            ):
+                return
+            if (
+                kind == "getRemoteFile"
+                or (
+                    kind == "getSupergroup"
+                    and (self.group_id is None or req.get("supergroup_id") != self.group_id)
+                )
+                or (
+                    kind == "sendMessage"
+                    and (
+                        req.get("input_message_content", {}).get("@type") != "inputMessageDocument"
+                    )
+                )
+            ):
+                raise Forbidden("Operação fora do perfil VaultGram Test.")
+            if kind == "sendMessage":
+                file = req["input_message_content"].get("document", {}).get("document", {})
+                if (
+                    file.get("@type") == "inputFileId"
+                    and file.get("id") not in self.preliminary_ids
+                ):
+                    raise Forbidden("Arquivo preliminar não pertence à operação ativa.")
+            super().check(req)
 
 
 def translate_error(code: int, message: str, *, lookup: bool = False) -> VaultError:
@@ -124,14 +160,20 @@ class TdlibTransport:
         self._td = td
         self.chat_id = chat_id
         self._lock = RLock()
+        self._ops_lock = RLock()
+        self._active_ops = 0
 
     @contextmanager
-    def _operation(self, control: TransferControl | None = None):
-        if control is None:
-            self._lock.acquire()
-        else:
-            while not self._lock.acquire(timeout=0.2):
-                control.check()
+    def _operation(self, control: TransferControl | None = None, *, concurrent: bool = False):
+        multiplex = concurrent and bool(getattr(self._td, "multiplexed", False))
+        if not multiplex:
+            if control is None:
+                self._lock.acquire()
+            else:
+                while not self._lock.acquire(timeout=0.2):
+                    control.check()
+        with self._ops_lock:
+            self._active_ops += 1
         try:
             if control is not None:
                 control.check()
@@ -146,12 +188,15 @@ class TdlibTransport:
                     "forbidden", "Operação fora do armazenamento autorizado."
                 ) from None
         finally:
-            self._td.progress_observer = None
-            self._td.policy.allowed_files.clear()
-            self._td.policy.preliminary_path = None
-            self._td.policy.preliminary_id = None
-            self._td.policy.download_id = None
-            self._lock.release()
+            if not multiplex:
+                self._td.progress_observer = None
+            with self._ops_lock:
+                self._active_ops -= 1
+                if self._active_ops == 0:
+                    with self._td.policy._lock:
+                        self._td.policy.allowed_files.clear()
+            if not multiplex:
+                self._lock.release()
 
     @staticmethod
     def _doc(msg: dict) -> RemoteDocument | None:
@@ -200,23 +245,33 @@ class TdlibTransport:
                     "interrupt_unconfirmed", "TDLib ainda não confirmou o resultado do envio."
                 ) from None
 
-    def _preupload(self, source: dict, size: int, control: TransferControl) -> dict:
+    def _preupload(self, source: dict, size: int, control: TransferControl) -> tuple[dict, int]:
         control.check()
-        self._td.policy.preliminary_path = source["path"]
+        priority = max(1, min(32, getattr(control, "priority", 16)))
+        path_str = source["path"]
+        with self._td.policy._lock:
+            self._td.policy.preliminary_paths.add(path_str)
         try:
             file = self._td.call(
                 {
                     "@type": "preliminaryUploadFile",
                     "file": source,
                     "file_type": {"@type": "fileTypeDocument"},
-                    "priority": 16,
+                    "priority": priority,
                 }
             )
         except TimeoutError:
+            with self._td.policy._lock:
+                self._td.policy.preliminary_paths.discard(path_str)
             self._check_ambiguous_send(control)
             raise
+        except BaseException:
+            with self._td.policy._lock:
+                self._td.policy.preliminary_paths.discard(path_str)
+            raise
         file_id = file["id"]
-        self._td.policy.preliminary_id = file_id
+        with self._td.policy._lock:
+            self._td.policy.preliminary_ids.add(file_id)
         active = False
 
         def ready(info: dict, *, update=False) -> bool:
@@ -236,52 +291,82 @@ class TdlibTransport:
                 return True if ready(update["file"], update=True) else None
             return None
 
+        release_watch = self._td.watch_file(file_id) if hasattr(self._td, "watch_file") else None
         try:
             if not ready(file):
-                self._td.pump_until(uploaded, timeout=TIMEOUT, check=control.check)
+                if hasattr(self._td, "wait_file"):
+                    self._td.wait_file(
+                        file_id,
+                        lambda info: True if ready(info, update=True) else None,
+                        timeout=TIMEOUT,
+                        check=control.check,
+                    )
+                else:
+                    self._td.pump_until(uploaded, timeout=TIMEOUT, check=control.check)
             control.check()
         except (VaultError, TimeoutError):
-            self._cancel_file({"@type": "cancelPreliminaryUploadFile", "file_id": file_id})
+            try:
+                self._cancel_file({"@type": "cancelPreliminaryUploadFile", "file_id": file_id})
+            finally:
+                with self._td.policy._lock:
+                    self._td.policy.preliminary_ids.discard(file_id)
+                    self._td.policy.preliminary_paths.discard(path_str)
             raise
-        return {"@type": "inputFileId", "id": file_id}
+        except BaseException:
+            with self._td.policy._lock:
+                self._td.policy.preliminary_ids.discard(file_id)
+                self._td.policy.preliminary_paths.discard(path_str)
+            raise
+        finally:
+            if release_watch is not None:
+                release_watch()
+        with self._td.policy._lock:
+            self._td.policy.preliminary_paths.discard(path_str)
+        return {"@type": "inputFileId", "id": file_id}, file_id
 
     def send(self, path: Path, caption: str, progress: Progress) -> RemoteDocument:
         if not parse_caption(caption):
             raise VaultError("forbidden", "Documento sem identificação do VaultGram.")
         control = progress if isinstance(progress, TransferControl) else None
-        with self._operation(control):
+        with self._operation(control, concurrent=control is not None):
             source = {"@type": "inputFileLocal", "path": str(path.resolve())}
-            if control:
-                source = self._preupload(source, path.stat().st_size, control)
-                try:
-                    control.before_publish()
-                except VaultError:
-                    self._cancel_file(
-                        {"@type": "cancelPreliminaryUploadFile", "file_id": source["id"]}
-                    )
-                    raise
+            prelim_id = None
             try:
-                sent = self._call(
-                    "sendMessage",
-                    timeout=PUBLICATION_TIMEOUT,
-                    input_message_content={
-                        "@type": "inputMessageDocument",
-                        "document": {
-                            "@type": "inputDocument",
-                            "document": source,
-                            "disable_content_type_detection": True,
+                if control:
+                    source, prelim_id = self._preupload(source, path.stat().st_size, control)
+                    try:
+                        control.before_publish()
+                    except VaultError:
+                        self._cancel_file(
+                            {"@type": "cancelPreliminaryUploadFile", "file_id": prelim_id}
+                        )
+                        raise
+                try:
+                    sent = self._call(
+                        "sendMessage",
+                        timeout=PUBLICATION_TIMEOUT,
+                        input_message_content={
+                            "@type": "inputMessageDocument",
+                            "document": {
+                                "@type": "inputDocument",
+                                "document": source,
+                                "disable_content_type_detection": True,
+                            },
+                            "caption": {"@type": "formattedText", "text": caption},
                         },
-                        "caption": {"@type": "formattedText", "text": caption},
-                    },
-                )
-            except TdRequestError as exc:
-                if control and exc.code in {400, 401, 403, 429}:
-                    control.publication_failed()
-                raise
-            except TimeoutError:
-                raise VaultError(
-                    "send_unconfirmed", "Resposta de publicação indisponível."
-                ) from None
+                    )
+                except TdRequestError as exc:
+                    if control and exc.code in {400, 401, 403, 429}:
+                        control.publication_failed()
+                    raise
+                except TimeoutError:
+                    raise VaultError(
+                        "send_unconfirmed", "Resposta de publicação indisponível."
+                    ) from None
+            finally:
+                if prelim_id is not None:
+                    with self._td.policy._lock:
+                        self._td.policy.preliminary_ids.discard(prelim_id)
             message = sent
             if sent.get("sending_state"):
                 pending_id = sent["id"]
@@ -298,7 +383,13 @@ class TdlibTransport:
                     result = send_outcome(update, pending_id)
                     return update if result else None
 
-                self._td.progress_observer = sample
+                release_watch = (
+                    self._td.watch_file(pending_file, sample)
+                    if hasattr(self._td, "watch_file")
+                    else None
+                )
+                if release_watch is None:
+                    self._td.progress_observer = sample
                 # A publicação já começou. Aguarde o ID definitivo sem apagar a mensagem.
                 try:
                     update = self._td.pump_until(outcome, timeout=PUBLICATION_TIMEOUT)
@@ -306,6 +397,9 @@ class TdlibTransport:
                     raise VaultError(
                         "send_unconfirmed", "Confirmação de publicação indisponível."
                     ) from None
+                finally:
+                    if release_watch is not None:
+                        release_watch()
                 if update["@type"] == "updateMessageSendFailed":
                     if control:
                         control.publication_failed()
@@ -324,7 +418,7 @@ class TdlibTransport:
         if ref.chat_id != self.chat_id or ref.message_id <= 0:
             raise VaultError("forbidden", "Referência fora do armazenamento autorizado.")
         control = progress if isinstance(progress, TransferControl) else None
-        with self._operation(control):
+        with self._operation(control, concurrent=control is not None):
             try:
                 message = self._call("getMessage", message_id=ref.message_id, control=control)
             except TdRequestError as exc:
@@ -335,19 +429,25 @@ class TdlibTransport:
             file = message["content"]["document"]["document"]
             file_id = file["id"]
             cached = file.get("local", {}).get("is_downloading_completed", False)
+            priority = max(1, min(32, getattr(control, "priority", 16) if control else 16))
 
             def sample(update: dict) -> None:
                 if update["id"] == file_id:
                     progress(update.get("local", {}).get("downloaded_size", 0), doc.size)
 
-            self._td.progress_observer = sample
-            self._td.policy.download_id = file_id
+            release_watch = (
+                self._td.watch_file(file_id, sample) if hasattr(self._td, "watch_file") else None
+            )
+            if release_watch is None:
+                self._td.progress_observer = sample
+            with self._td.policy._lock:
+                self._td.policy.download_ids.add(file_id)
             try:
                 result = self._td.call(
                     {
                         "@type": "downloadFile",
                         "file_id": file_id,
-                        "priority": 16,
+                        "priority": priority,
                         "offset": 0,
                         "limit": 0,
                         "synchronous": True,
@@ -367,6 +467,11 @@ class TdlibTransport:
                         }
                     )
                 raise
+            finally:
+                if release_watch is not None:
+                    release_watch()
+                with self._td.policy._lock:
+                    self._td.policy.download_ids.discard(file_id)
             local = result.get("local", {})
             if not local.get("is_downloading_completed") or not local.get("path"):
                 raise VaultError("network", "Download incompleto no TDLib.")

@@ -46,7 +46,7 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication
 
     from vaultgram.ui.controller import DesktopController
-    from vaultgram.ui.pages import concurrency_preference
+    from vaultgram.ui.pages import concurrency_preference, queue_mode_preference
     from vaultgram.ui.window import VaultWindow
 
     app = QApplication([sys.argv[0]])
@@ -97,7 +97,12 @@ def main() -> int:
     )
     window = VaultWindow(controller, settings)
     window.show()
-    QTimer.singleShot(0, lambda: controller.connect_session(concurrency_preference(settings)))
+    QTimer.singleShot(
+        0,
+        lambda: controller.connect_session(
+            concurrency_preference(settings), queue_mode_preference(settings)
+        ),
+    )
     return app.exec()
 
 

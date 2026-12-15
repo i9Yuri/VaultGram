@@ -54,10 +54,6 @@ class CtypesTdjson:
         return self._lib.td_execute(request)
 
 
-def load_backend():
-    """Carrega a libtdjson.so oficial local; usa o pacote tdjson apenas enquanto não compilada."""
-    if os.environ.get("VAULTGRAM_TDJSON_PATH") or DEFAULT_LIB_PATH.is_file():
-        return CtypesTdjson(find_tdjson_path())
-    import tdjson  # fallback temporário até ./scripts/build_tdlib.sh ser executado
-
-    return tdjson
+def load_backend() -> CtypesTdjson:
+    """Carrega exclusivamente a `libtdjson.so` oficial compilada localmente."""
+    return CtypesTdjson(find_tdjson_path())

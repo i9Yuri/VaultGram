@@ -81,11 +81,19 @@ def load(name: str) -> dict:
     return json.loads((RESULTS / f"{name}.json").read_text())
 
 
+class StepSkipped(Exception):
+    pass
+
+
 class Report:
     """Registra cada passo com ok/erro/tempo; um passo falho não derruba os demais."""
 
     def __init__(self) -> None:
         self.steps: dict[str, dict] = {}
+
+    def skip(self, name: str, reason: str) -> None:
+        self.steps[name] = {"ok": False, "skipped": True, "secs": 0.0, "reason": reason}
+        print(f"[SKIP] {name}: {reason}")
 
     def run(self, name: str, fn):
         t0 = time.monotonic()
@@ -94,6 +102,9 @@ class Report:
             self.steps[name] = {"ok": True, "secs": round(time.monotonic() - t0, 2), **data}
             print(f"[ok]   {name}")
             return data
+        except StepSkipped as e:
+            self.skip(name, str(e))
+            return None
         except Exception as e:  # noqa: BLE001 - queremos registrar qualquer falha
             self.steps[name] = {
                 "ok": False,
@@ -125,6 +136,9 @@ def test_chat_id(td: Td) -> int:
 
 # ---------- operações sobre o TDLib ----------
 def upload_doc(td: Td, chat_id: int, path: Path, caption: str) -> dict:
+    abs_path = path.resolve()
+    if not abs_path.is_file():
+        raise FileNotFoundError(f"Arquivo para upload não encontrado: {abs_path}")
     td.file_events.clear()
     t0 = time.monotonic()
     sent = td.call(
@@ -133,8 +147,11 @@ def upload_doc(td: Td, chat_id: int, path: Path, caption: str) -> dict:
             "chat_id": chat_id,
             "input_message_content": {
                 "@type": "inputMessageDocument",
-                "document": {"@type": "inputFileLocal", "path": str(path)},
-                "disable_content_type_detection": True,
+                "document": {
+                    "@type": "inputDocument",
+                    "document": {"@type": "inputFileLocal", "path": str(abs_path)},
+                    "disable_content_type_detection": True,
+                },
                 "caption": {"@type": "formattedText", "text": caption},
             },
         }
@@ -339,6 +356,8 @@ def cmd_validate() -> None:
     rep.run("single_upload", single_upload)
 
     def single_search():
+        if "single" not in state:
+            raise StepSkipped("single_upload falhou")
         r = search_token(td, chat, token)
         return {**r, "found": state["single"]["message_id"] in r["ids"], "ids": len(r["ids"])}
 
@@ -405,10 +424,12 @@ def cmd_phase_b() -> None:
     td, prompts = open_td()
     rep.steps["session_persisted"] = {"ok": prompts == 0, "interactions": prompts}
     chat = test_chat_id(td)
-    one = st["single"]
+    one = st.get("single")
     rep.run("chat_available_after_restart", lambda: {"chat_id_matches": chat == st["chat_id"]})
 
     def by_ids():
+        if not one:
+            raise StepSkipped("single_upload falhou na fase A")
         dest = WORK / "single_dl_ids.bin"
         r = download_msg(td, chat, one["message_id"], dest)
         ok = sha256_file(dest) == one["sha256"]
@@ -420,6 +441,8 @@ def cmd_phase_b() -> None:
     rep.run("download_by_chat_message_id", by_ids)
 
     def by_remote():
+        if not one:
+            raise StepSkipped("single_upload falhou na fase A")
         dest = WORK / "single_dl_remote.bin"
         r = download_remote_id(td, one["remote_id"], dest)
         ok = sha256_file(dest) == one["sha256"]
@@ -431,6 +454,8 @@ def cmd_phase_b() -> None:
     rep.run("download_by_remote_id", by_remote)
 
     def by_search():
+        if not one:
+            raise StepSkipped("single_upload falhou na fase A")
         s = search_token(td, chat, one["token"])
         if not s["ids"]:
             raise LookupError("não encontrado por legenda")
@@ -447,7 +472,9 @@ def cmd_phase_b() -> None:
     rep.run("recover_by_caption_search_after_restart", by_search)
 
     def manifest_probe():
-        mp = st["manifest_probe"]
+        mp = st.get("manifest_probe")
+        if not mp:
+            raise StepSkipped("manifest_send_search_download falhou na fase A")
         s = search_token(td, chat, mp["token"])
         if not s["ids"]:
             raise LookupError("manifesto não encontrado")
@@ -460,7 +487,9 @@ def cmd_phase_b() -> None:
     rep.run("manifest_recovered_after_restart", manifest_probe)
 
     def multi():
-        mu = st["multi"]
+        mu = st.get("multi")
+        if not mu:
+            raise StepSkipped("multi_volume_upload falhou na fase A")
         s = search_token(td, chat, mu["node"])
         mids = []
         for i in s["ids"]:  # acha o documento de manifesto entre os resultados

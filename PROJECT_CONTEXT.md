@@ -1,18 +1,22 @@
 # PROJECT_CONTEXT: VaultGram
 
 ## Visão geral
-App desktop pessoal (Nobara/KDE, uso local e privado) que usa a conta Telegram do dono como backend de armazenamento, estilo Drive. Stack: Python 3.14, PySide6 6.11, TDLib via wheel `tdjson` 1.8.72, SQLite, pytest, ruff.
+App desktop pessoal (Nobara/KDE, uso local e privado) que usa a conta Telegram do dono como backend de armazenamento, estilo Drive. Stack: Python 3.14, PySide6, TDLib 1.8.72 oficial compilada localmente (`libtdjson.so` via `ctypes`), SQLite, pytest, ruff.
 
-## Estado real (Fase 1.2, 2026-12-14)
-**Impedimento concreto:** a validação real exige sua conta (api_id/api_hash, telefone, código, 2FA, autorização para criar o canal). Eu não tenho acesso ao seu terminal interativo nem devo receber esses dados no chat. Tudo está pronto; falta você executar os 5 comandos abaixo.
+## Estado real (Fase 1.2 concluída, 2026-12-14)
+Prova de conceito **100% validada** na conta real, usando `libtdjson.so.1.8.72` oficial compilada do commit `13dc0eb1222c037858df722cb0141ec436bb23b2` (pacote `tdjson` de terceiros desinstalado).
 
 | Item | Status |
 |---|---|
-| `tdjson` 1.8.72 (TDLib layer 236) em Python 3.14, Nobara 44 | **Verificado** (Fase 1) |
-| TDLib inicializa e chega a `WaitPhoneNumber` | **Verificado** (Fase 1) |
-| Divisão em volumes, remontagem com SHA-256 por volume e total, manifesto JSON | **Verificado offline** (pytest, 17 testes verdes, ruff limpo) |
-| Login real, persistência de sessão, upload/confirmação, IDs temp/final, download por `(chat,msg)` e por `remote_id`, busca por legenda, manifesto no canal, multi-volume real, benchmark 100 MiB | **NÃO executado.** Script `validate.py` escrito, ainda não rodado contra o Telegram: pode ter bugs só visíveis com a rede |
-Resultados reais serão gravados em `~/.local/share/vaultgram/results/*.json` (sanitizados) e copiados para a seção "Resultados reais" abaixo.
+| `libtdjson.so.1.8.72` oficial (commit `13dc0eb1222c037858df722cb0141ec436bb23b2`) via `ctypes` | **Verificado** (carregada de `~/.local/share/vaultgram/lib/libtdjson.so.1.8.72`, `tdjson` removido) |
+| Login real com 2FA + persistência da sessão após reinício | **Verificado** (3 interações no 1º login; 0 interações ao reiniciar) |
+| Canal privado dedicado (`VaultGram Test`) + restrição por `Policy` | **Verificado** (`is_channel=true`, `has_public_username=false`) |
+| Upload + confirmação (`pending` → `final`), `remote_id`/`unique_id`, busca `searchChatMessages` | **Verificado** (`id_changed=true`, `uploaded_flag=true`, busca em 1 tentativa) |
+| Download por `(chat_id, message_id)`, por `remote_id`, manifesto JSON e multi-volume (6 vols) | **Verificado** (SHA-256 idêntico em todos os fluxos, inclusive após reinício) |
+| Benchmark 100 MiB (upload e download em processos separados) | **Verificado** (ver Resultados reais) |
+| Suíte unitária e lint | **Verificado** (`pytest`: 59 testes verdes; `ruff check` e `format`: limpos) |
+
+Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8.72 exige `inputDocument` envolvendo `inputFileLocal` (e não `inputFileLocal` direto, que causava `400 InputFile is not specified`). Etapas dependentes em `validate.py` agora usam `StepSkipped` quando falta pré-requisito.
 
 ## Auditoria de segurança (2026-12-14)
 Detalhes e evidências em `docs/SECURITY.md`. Resumo: sessão real ativa (3 interações, depois 0); banco TDLib cifrado; conexão só ao Telegram; nenhum segredo no Git. Corrigido: permissões frouxas (agora 0700/0600 + umask 077), log do TDLib nível 0, descarte de updates de outros chats, remoção do PoC antigo que aceitava qualquer chat, `Policy` no transporte (escrita só no canal permitido; sem apagar/editar). Novo: `validate logout`. Risco residual em substituição: `tdjson_ctypes.py` (`ctypes` sobre `libtdjson.so` oficial) e `scripts/build_tdlib.sh` (commit `13dc0eb1222c037858df722cb0141ec436bb23b2`, Release `-j8`) estão prontos e testados (56 testes). Falta instalar `gperf` (`sudo dnf install -y gperf`) e rodar `./scripts/build_tdlib.sh` para validar a biblioteca oficial e remover `tdjson` de `pyproject.toml`. Contrato para o próximo agente: toda nova operação do TDLib exige entrada explícita em `policy.py` e teste.
@@ -35,7 +39,17 @@ Obter credenciais: entre em https://my.telegram.org com seu telefone, "API devel
 `validate`/`bench` só usam o chat em `~/.config/vaultgram/test_chat.json`; não listam nem leem outros chats. Testes: `.venv/bin/pytest -q && .venv/bin/ruff check src tests`.
 
 ## Resultados reais
-_(vazio: aguardando a execução acima)_
+- **Validação funcional (`validate.json`, `all_ok: true`):**
+  - Sessão persistida: `0` interações antes e após reinício.
+  - Upload único (256 KiB): `1.01 s`, `pending_id=1048577` (`messageSendingStatePending`) → `final_id=2097152`, `uploaded_flag=true`, progresso monotônico (7 eventos).
+  - Busca imediata e após reinício: `searchChatMessages` encontrou na 1ª tentativa (`0.46 s` / `0.25 s`).
+  - Manifesto JSON: enviado, encontrado via `searchChatMessages` e baixado idêntico antes e após reinício (`1.02 s` / `0.22 s`).
+  - Download por `(chat_id, message_id)` (`1.14 s`) e por `remote_id` (`0.0 s`, hit do cache local do TDLib): SHA-256 igual.
+  - Multi-volume (1.000.003 B em 6 volumes de 200.000 B + manifesto): upload em `5.56 s`, download + remontagem após reinício em `2.69 s`, SHA-256 igual.
+- **Benchmark 100 MiB (`bench.json`, 104.857.600 B, processos separados):**
+  - **Upload:** `18.99 s`, média **5.27 MiB/s**, 1602 eventos monotônicos de progresso, RAM baseline `66.3 MiB` → após upload `76.2 MiB` (pico `76.6 MiB`).
+  - **Download:** `11.1 s`, média **9.01 MiB/s**, 1601 eventos monotônicos, RAM `72.4 MiB` (pico `73.6 MiB`), `sha256_equal: true`.
+  - Limitação observada: `downloadFile` retorna o arquivo no cache `tdlib_files` (cópia adicional para destino final se não mover/limpar).
 
 ## Segurança (revisado)
 - Segredos e dados ficam fora do repo (`~/.config/vaultgram` 0700, `~/.local/share/vaultgram` 0700, arquivos 0600). `.gitignore` cobre `.venv`, `credentials.json`, `*.key`, `results/`, `poc_work/`, `*.vol`, `*.part`, `.directory`.
@@ -44,7 +58,7 @@ _(vazio: aguardando a execução acima)_
 - Isolamento do Git (NÃO executado, aguarda sua autorização). Opção recomendada: `git subtree split --prefix=VaultGram -b vaultgram-only` no monorepo e depois `git clone --branch vaultgram-only ../ ~/Desktop/Yuri/Projects/VaultGram-repo`: preserva o histórico e não altera o pai. Alternativa: `git init` dentro de `VaultGram` + `git rm -r --cached VaultGram` no pai (altera o pai; evitar sem backup).
 
 ## Decisões
-- `tdjson` direto, sem `python-telegram`. Chat de teste = canal privado dedicado; `Policy` deny-by-default no transporte.
+- `libtdjson.so` oficial (TDLib 1.8.72, commit `13dc0eb1222c037858df722cb0141ec436bb23b2`) via `ctypes` (`tdjson_ctypes.py`), sem pacote `tdjson` de terceiros. Chat de teste = canal privado dedicado; `Policy` deny-by-default no transporte.
 - Referência persistente = `(chat_id, message_id)` final; ID temporário nunca é salvo. Legenda imutável `VG1 {...}` por volume; renomear/mover só altera o catálogo.
 - Catálogo remoto = snapshot + journal + manifestos em chat dedicado.
 - Repo git é o monorepo `../`; `AGENTS.md` local substituiu o symlink do global (o global segue valendo).

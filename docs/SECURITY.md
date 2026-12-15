@@ -5,7 +5,7 @@ Auditoria de 2026-12-14, conta pessoal principal. Cada item indica a evidência.
 ## Resumo
 | # | Tema | Resultado |
 |---|---|---|
-| 1 | Procedência do `tdjson` | **Risco residual aceito**: pacote de terceiros, binário não reproduzível por mim |
+| 1 | Procedência do `tdjson` | **Resolvido**: pacote de terceiros removido; `libtdjson.so.1.8.72` compilada localmente do `tdlib/td` (`13dc0eb1222c037858df722cb0141ec436bb23b2`) via `ctypes` |
 | 2 | Comunicação externa | OK: 1 conexão observada, só faixa do Telegram. Fallbacks de DNS do TDLib existem no binário |
 | 3 | Vazamento em logs/arquivos | **Corrigido** (log nível 0; sem segredos em disco fora dos 2 arquivos 0600) |
 | 4 | Criptografia do banco | OK: cifrado com chave aleatória de 32 bytes. Chave fica no mesmo perfil de usuário |
@@ -20,8 +20,7 @@ Auditoria de 2026-12-14, conta pessoal principal. Cada item indica a evidência.
 - `tdjson 1.8.72`: autor individual ("AYMEN", repositório github.com/AYMENJD/tdjson), licença MIT, **não é o pacote oficial do Telegram**. Sem dependências Python. Sem assinatura/atestado no PyPI.
 - Verificado: os 12 arquivos instalados batem com o `RECORD` (0 divergências); o wheel baixado do PyPI bate com o sha256 publicado; 10 de 11 arquivos instalados são idênticos ao wheel (a exceção é o `RECORD`, reescrito pelo instalador).
 - A camada Python/C++ própria do pacote é um repasse de 4 funções (`td_create_client_id`, `td_send`, `td_receive`, `td_execute`), código lido (`tdjson.cpp`, 43 linhas): sem rede, sem logs, sem telemetria.
-- O TDLib embutido (`libtdjson`, 54 MB) declara o commit `13dc0eb` ("Update version to 1.8.72"), que existe no repositório oficial `tdlib/td`. **Não verifiquei que o binário foi compilado desse código**: só compilando o TDLib eu mesmo. Esse binário vê telefone, código e 2FA.
-- **Preparação para substituição (em andamento):** criado `src/vaultgram/poc/tdjson_ctypes.py` (binding `ctypes` direto sobre a API JSON oficial, priorizando `~/.local/share/vaultgram/lib/libtdjson.so`) e `scripts/build_tdlib.sh` (clona `https://github.com/tdlib/td.git` no commit `13dc0eb1222c037858df722cb0141ec436bb23b2`, compila `tdjson` em Release `-j8`). Pendente apenas `gperf` (requer `sudo dnf install -y gperf`) e execução do script pelo usuário; o pacote `tdjson` só será removido após validar a biblioteca compilada com a sessão existente.
+- **Substituição concluída (2026-12-14):** `libtdjson.so.1.8.72` compilada em Release a partir do repositório oficial `https://github.com/tdlib/td.git` no commit `13dc0eb1222c037858df722cb0141ec436bb23b2` via `scripts/build_tdlib.sh` e carregada exclusivamente por `src/vaultgram/poc/tdjson_ctypes.py` (`ctypes`). O pacote `tdjson` de terceiros foi desinstalado do `.venv` e removido de `pyproject.toml`, sem fallback. A sessão existente foi reutilizada com 0 interações.
 - `pip-audit`: nenhuma vulnerabilidade conhecida nas dependências instaladas (consulta só envia nomes/versões públicos).
 
 ## 2. Comunicação externa

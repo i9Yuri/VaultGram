@@ -107,12 +107,6 @@ class DropView:
         self._set_drop_target(None, "")
 
     def dragEnterEvent(self, event):
-        self._handle_drag(event)
-
-    def dragMoveEvent(self, event):
-        self._handle_drag(event)
-
-    def _handle_drag(self, event) -> None:
         if not (self.isEnabled() and self.acceptDrops()):
             self._clear_drop_target()
             event.ignore()
@@ -120,16 +114,10 @@ class DropView:
         mime = event.mimeData()
         items = decode_internal_drag(mime)
         if items:
-            target = self._internal_target_at(event.position().toPoint())
-            if target is not None:
-                target_id, target_name, index = target
-                if can_move_items(items, target_id):
-                    self._set_drop_target(index, move_hint(items, target_name))
-                    event.setDropAction(Qt.DropAction.MoveAction)
-                    event.accept()
-                    return
-            self._clear_drop_target()
-            event.ignore()
+            # Aceita na entrada da view para que dragMoveEvent continue acompanhando o cursor até uma pasta.
+            self._update_internal_hover(event.position().toPoint(), items)
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
             return
         self._clear_drop_target()
         if self._allow_external_drops and local_drop_paths(mime.urls()):
@@ -137,6 +125,37 @@ class DropView:
             event.accept()
         else:
             event.ignore()
+
+    def dragMoveEvent(self, event):
+        if not (self.isEnabled() and self.acceptDrops()):
+            self._clear_drop_target()
+            event.ignore()
+            return
+        mime = event.mimeData()
+        items = decode_internal_drag(mime)
+        if items:
+            if self._update_internal_hover(event.position().toPoint(), items):
+                event.setDropAction(Qt.DropAction.MoveAction)
+                event.accept()
+            else:
+                event.ignore()
+            return
+        self._clear_drop_target()
+        if self._allow_external_drops and local_drop_paths(mime.urls()):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def _update_internal_hover(self, pos: QPoint, items: tuple[dict, ...]) -> bool:
+        target = self._internal_target_at(pos)
+        if target is not None:
+            target_id, target_name, index = target
+            if can_move_items(items, target_id):
+                self._set_drop_target(index, move_hint(items, target_name))
+                return True
+        self._clear_drop_target()
+        return False
 
     def dragLeaveEvent(self, event):
         self._clear_drop_target()

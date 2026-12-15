@@ -168,6 +168,24 @@ def apply_theme(window, preference: str) -> dict[str, str]:
         }
         QProgressBar::chunk { background: $selected; border-radius: 4px; }
         QScrollArea { background: transparent; border: 0; }
+        QTabBar { background: transparent; border: 0; }
+        QTabBar::tab {
+            background: transparent; color: $muted; border: 1px solid transparent;
+            border-bottom: 2px solid transparent; border-radius: 6px;
+            padding: 6px 14px; margin-right: 4px; font-weight: 500;
+        }
+        QTabBar::tab:hover { background: $hover; color: $ink; }
+        QTabBar::tab:selected {
+            background: $selected; color: $accent; border-color: $line;
+            border-bottom: 2px solid $accent; font-weight: 650;
+        }
+        QTabBar::tab:focus { border-color: $focus; }
+        QWidget#transferDrawer { background: $side; border-top: 1px solid $line; }
+        QWidget#drawerBar { background: $side; }
+        QWidget#drawerBar:hover { background: $hover; }
+        QWidget#drawerBody { background: $surface; border-bottom: 1px solid $line; }
+        QWidget#drawerHeader { background: $header; border-bottom: 1px solid $line; }
+        QWidget#drawerRow { border-bottom: 1px solid $line; }
     """
         ).substitute(
             colors, combo_arrow=(Path(__file__).with_name("assets") / "chevron-down.svg").as_posix()

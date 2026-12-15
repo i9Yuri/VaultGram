@@ -50,6 +50,7 @@ class Transfers:
         self._run_lock = Lock()
         self._progress_lock = RLock()
         self._live: dict[int, tuple[int, float, int, float, float]] = {}
+        self._stages: dict[int, tuple[str, str, bool]] = {}
         self._events: deque[TransferStatus] = deque(maxlen=1024)
         self._recover_workers()
         with catalog.transaction() as db:
@@ -196,7 +197,15 @@ class Transfers:
         state = row["state"]
         with self._progress_lock:
             active = self._live.get(row["id"])
+            live_stage = self._stages.get(row["id"])
         seconds = row["active_seconds"]
+        stage, stage_detail, determinate = state, "", False
+        if state == "queued":
+            stage_detail = "Aguardando na fila"
+        elif state == "done":
+            stage_detail, determinate = "Concluído", True
+        elif state == "retry" and row["error"] == "send_unconfirmed":
+            stage, stage_detail = "confirming", "Aguardando confirmação do Telegram"
         if active and state == "running":
             done, sampled, _, rate, started = active
             done = max(done, row["bytes_done"])
@@ -204,9 +213,19 @@ class Transfers:
             current = rate if time.monotonic() - sampled <= 4 else 0.0
             if row["command"] in STOPPING:
                 state = STOPPING[row["command"]]
+                stage = state
+                stage_detail = "Pausando…" if state == "pausing" else "Cancelando…"
+                determinate = False
                 current = 0.0
+            elif live_stage is not None:
+                stage, stage_detail, determinate = live_stage
+                if not determinate:
+                    current = 0.0
+            else:
+                stage_detail, determinate = "Em processamento", False
         if seconds:
             average = done / seconds
+        eta = max(0, row["size"] - done) / current if current and determinate else None
         return TransferStatus(
             row["id"],
             row["node_id"],
@@ -216,12 +235,15 @@ class Transfers:
             row["size"],
             current,
             average,
-            max(0, row["size"] - done) / current if current else None,
+            eta,
             row["error"],
             row["retry_at"],
             row["name"],
             row["checkpoint"],
             (row["size"] + row["volume_size"] - 1) // row["volume_size"],
+            stage,
+            stage_detail,
+            determinate,
         )
 
     def status(self, tid: int) -> TransferStatus:
@@ -262,6 +284,15 @@ class Transfers:
         status = self.status(tid)
         with self._progress_lock:
             self._events.append(status)
+
+    def _set_stage(self, tid: int, stage: str, detail: str, determinate: bool = False) -> None:
+        with self._progress_lock:
+            previous = self._stages.get(tid)
+            current = (stage, detail, determinate)
+            if previous == current:
+                return
+            self._stages[tid] = current
+        self._emit(tid)
 
     def _sample(self, tid: int, value: int) -> None:
         now = time.monotonic()
@@ -380,12 +411,14 @@ class Transfers:
         started = time.monotonic()
         with self._progress_lock:
             self._live[tid] = row["bytes_done"], started, row["bytes_done"], 0.0, started
+            self._stages[tid] = ("preparing", "Preparando transferência", False)
         self._emit(tid)
         try:
             self._run_job(row, started)
         finally:
             with self._progress_lock:
                 self._live.pop(tid, None)
+                self._stages.pop(tid, None)
         self._emit(tid)
 
     def _run_job(self, row, started: float) -> None:
@@ -450,6 +483,7 @@ class Transfers:
                 )
             ]
         for caption in captions:
+            self._set_stage(tid, "reconciling", "Aguardando confirmação do Telegram", False)
             doc = self.remote.find(caption, ignore_progress)
             if doc is None:
                 continue
@@ -485,6 +519,7 @@ class Transfers:
         volumes = []
         refs = []
         path = Path(row["path"])
+        self._set_stage(tid, "preparing", "Preparando arquivo", False)
         with (
             tempfile.TemporaryDirectory(prefix="vaultgram-volume-") as work,
             os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src,
@@ -502,6 +537,13 @@ class Transfers:
                 partial = Path(work) / f"{index:06d}.vol"
                 vol_hash = hashlib.sha256()
                 confirmed = previous is not None and previous["ref"] is not None
+                if not confirmed:
+                    self._set_stage(
+                        tid,
+                        "preparing_volume",
+                        f"Preparando volume {index + 1} de {count} (SHA-256)",
+                        False,
+                    )
                 with open(os.devnull if confirmed else partial, "wb") as out:
                     remaining = size
                     while remaining:
@@ -533,10 +575,29 @@ class Transfers:
                                 (node_id, index, size, sha),
                             )
                     control = self._control(tid, base, size)
+                    if previous:
+                        self._set_stage(
+                            tid,
+                            "confirming_volume",
+                            f"Verificando volume {index + 1} de {count} no Telegram",
+                            False,
+                        )
                     doc = self.remote.find(caption, control) if previous else None
                     if doc is None:
                         control.check()
+                        self._set_stage(
+                            tid,
+                            "uploading_volume",
+                            f"Enviando volume {index + 1} de {count}",
+                            True,
+                        )
                         doc = self.remote.send(partial, caption, control)
+                    self._set_stage(
+                        tid,
+                        "confirming_volume",
+                        f"Aguardando confirmação do volume {index + 1} de {count}",
+                        False,
+                    )
                     ref = self.remote.check(doc, caption, size)
                     partial.unlink()
                 with self.catalog.transaction() as db:
@@ -554,6 +615,7 @@ class Transfers:
             if src.read(1) or signature(os.fstat(src.fileno())) != row["source_signature"]:
                 raise VaultError("source_changed", "Origem alterada durante o upload.")
         self._stop(tid)
+        self._set_stage(tid, "publishing_manifest", "Publicando manifesto", False)
         manifest = json.loads(
             build_manifest(
                 node_id, row["name"], total_size, digest.hexdigest(), limit, volumes, refs
@@ -564,6 +626,7 @@ class Transfers:
         self.remote.publish(
             "manifest", node_id, manifest, TransferControl(ignore_progress, lambda: self._stop(tid))
         )
+        self._set_stage(tid, "updating_catalog", "Atualizando catálogo", False)
         with self.catalog.transaction() as db:
             self._finish(db, tid)
             db.execute(
@@ -580,6 +643,7 @@ class Transfers:
 
     def _download(self, row) -> None:
         tid = row["id"]
+        self._set_stage(tid, "reading_manifest", "Consultando manifesto", False)
         manifest = json.loads(row["manifest"])
         validate_manifest(manifest, self.config.chat_id)
         dest = Path(row["path"])
@@ -603,6 +667,9 @@ class Transfers:
         ):
             base, start = 0, 0
             for volume in volumes[: row["checkpoint"]]:
+                self._set_stage(
+                    tid, "verifying_checkpoint", "Verificando volumes já baixados", False
+                )
                 if not self._copy_verify(out, None, volume, total, tid):
                     total = hashlib.sha256()
                     out.seek(0)
@@ -622,12 +689,24 @@ class Transfers:
                 caption = build_caption(row["node_id"], idx, len(volumes), volume["sha256"])
                 ref = MessageRef(volume["chat"], volume["msg"], volume["uid"])
                 spool = Path(work) / "volume.bin"
+                self._set_stage(
+                    tid,
+                    "downloading_volume",
+                    f"Baixando volume {idx + 1} de {len(volumes)}",
+                    True,
+                )
                 self.remote.call(
                     self.remote.transport.download,
                     ref,
                     caption,
                     spool,
                     self._control(tid, base, size),
+                )
+                self._set_stage(
+                    tid,
+                    "assembling",
+                    f"Reconstituindo e verificando volume {idx + 1} de {len(volumes)}",
+                    False,
                 )
                 with spool.open("rb") as inp:
                     if not self._copy_verify(inp, out, volume, total, tid) or inp.read(1):
@@ -641,10 +720,12 @@ class Transfers:
                         "UPDATE transfer SET checkpoint=?,bytes_done=? WHERE id=?",
                         (idx + 1, base, tid),
                     )
+            self._set_stage(tid, "verifying_sha256", "Verificando integridade SHA-256", False)
             if base != row["size"] or total.hexdigest() != manifest["sha256"]:
                 raise VaultError("integrity", "Hash ou tamanho do arquivo remontado divergente.")
             out.flush()
             os.fsync(out.fileno())
+        self._set_stage(tid, "finalizing", "Finalizando arquivo", False)
         self._publish_download(row, part, dest)
 
     def _publish_download(self, row, part: Path, dest: Path) -> None:

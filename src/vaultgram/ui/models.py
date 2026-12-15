@@ -8,9 +8,11 @@ from PySide6.QtCore import (
     QDateTime,
     QMimeData,
     QModelIndex,
+    QRect,
     QSortFilterProxyModel,
     Qt,
 )
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate, QStyleOptionProgressBar
 
 from .icons import icon
@@ -225,21 +227,30 @@ class FileSortProxy(QSortFilterProxyModel):
         self.setSortLocaleAware(True)
 
 
+def format_percent(done: int, total: int, state: str = "") -> tuple[int, str]:
+    if total <= 0:
+        pct = 100 if state == "done" else 0
+        return pct, f"{pct}%"
+    ratio = min(100.0, max(0.0, done * 100.0 / total))
+    pct_int = min(100, int(ratio))
+    if (0 < ratio < 10.0) or (99.0 < ratio < 100.0):
+        return pct_int, f"{ratio:.1f}%".replace(".", ",")
+    return pct_int, f"{pct_int}%"
+
+
 class TransferModel(QAbstractTableModel):
-    headers = ("Arquivo", "Direção", "Estado", "Progresso", "Volumes", "Velocidade", "ETA")
+    headers = ("Arquivo", "Direção", "Estado", "Progresso", "Vol. concl.", "Velocidade", "ETA")
     groups: ClassVar[dict[str, set[str]]] = {
-        "Todas": set(STATES),
-        "Em andamento": {"running", "pausing", "cancelling"},
-        "Em espera": {"queued", "paused", "retry"},
+        "Em andamento": {"queued", "running", "pausing", "cancelling", "paused", "retry"},
         "Concluídas": {"done"},
-        "Falhas": {"failed", "cancelled"},
+        "Histórico": {"cancelled", "failed"},
     }
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rows = ()
         self.all_rows = ()
-        self.group = "Todas"
+        self.group = "Em andamento"
 
     def replace(self, statuses) -> None:
         self.all_rows = tuple(statuses)
@@ -273,31 +284,58 @@ class TransferModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=DISPLAY):
         if role == DISPLAY and orientation == Qt.Orientation.Horizontal:
             return self.headers[section]
+        if (
+            role == Qt.ItemDataRole.ToolTipRole
+            and orientation == Qt.Orientation.Horizontal
+            and section == 4
+        ):
+            return "Volumes concluídos e confirmados em relação ao total"
         return None
 
     def data(self, index, role=DISPLAY):
         if (status := self.status(index)) is None:
             return None
         column = index.column()
+        indeterminate = status.state == "running" and not status.stage_determinate
+        pct_int, pct_text = format_percent(status.bytes_done, status.total, status.state)
         if role == DISPLAY:
-            state = STATES[status.state]
-            if status.error:
-                state += " · " + ERRORS.get(status.error, status.error)
+            if status.state == "running" and status.stage_detail:
+                state = status.stage_detail
+            elif status.state == "retry" and status.error == "send_unconfirmed":
+                state = "Aguardando confirmação do Telegram"
+            else:
+                state = STATES[status.state]
+                if status.error:
+                    state += " · " + ERRORS.get(status.error, status.error)
+            if indeterminate:
+                short_indet = {
+                    "reconciling": "Aguardando confirmação…",
+                    "confirming_volume": "Confirmando envio…",
+                    "publishing_manifest": "Publicando manifesto…",
+                    "updating_catalog": "Atualizando catálogo…",
+                    "verifying_sha256": "Verificando SHA-256…",
+                    "finalizing": "Finalizando…",
+                    "pausing": "Pausando…",
+                    "cancelling": "Cancelando…",
+                }.get(status.stage, "Em processamento…")
+                progress_text = short_indet
+            else:
+                progress_text = (
+                    f"{pct_text} · {human_bytes(status.bytes_done)} / {human_bytes(status.total)}"
+                )
             return (
                 status.name,
                 "Envio" if status.direction == "up" else "Download",
                 state,
-                f"{human_bytes(status.bytes_done)} / {human_bytes(status.total)}",
+                progress_text,
                 f"{status.volumes_done} / {status.total_volumes}",
-                f"{human_bytes(status.current_speed)}/s" if status.current_speed else "—",
-                human_eta(status.eta),
+                f"{human_bytes(status.current_speed)}/s"
+                if status.current_speed and not indeterminate
+                else "—",
+                human_eta(status.eta) if not indeterminate else "—",
             )[column]
         if role == PROGRESS and column == 3:
-            return (
-                min(100, status.bytes_done * 100 // status.total)
-                if status.total
-                else (100 if status.state == "done" else 0)
-            )
+            return -1 if indeterminate else pct_int
         if role == Qt.ItemDataRole.DecorationRole and column == 0:
             return icon("upload" if status.direction == "up" else "download", "#739abf")
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -309,13 +347,35 @@ class TransferProgressDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         app = QApplication.instance()
         app.style().drawPrimitive(QStyle.PrimitiveElement.PE_PanelItemViewItem, option, painter)
+        rect = option.rect.adjusted(10, 7, -10, -7)
+        text_rect = QRect(rect.x(), rect.y(), rect.width(), max(16, rect.height() - 12))
+        bar_rect = QRect(rect.x(), rect.bottom() - 7, rect.width(), 7)
+
+        painter.save()
+        active = bool(option.state & QStyle.StateFlag.State_Selected)
+        color = QPalette.ColorRole.HighlightedText if active else QPalette.ColorRole.Text
+        painter.setPen(option.palette.color(color))
+        painter.setFont(option.font)
+        label = option.fontMetrics.elidedText(
+            str(index.data(DISPLAY) or ""), Qt.TextElideMode.ElideRight, text_rect.width()
+        )
+        painter.drawText(
+            text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label
+        )
+        painter.restore()
+
         bar = QStyleOptionProgressBar()
         bar.state = option.state
         bar.palette = option.palette
-        bar.rect = option.rect.adjusted(9, 11, -9, -11)
-        bar.minimum = 0
-        bar.maximum = 100
-        bar.progress = index.data(PROGRESS)
-        bar.text = index.data(DISPLAY)
-        bar.textVisible = True
+        bar.rect = bar_rect
+        progress = index.data(PROGRESS)
+        if progress == -1:
+            bar.minimum = 0
+            bar.maximum = 0
+            bar.progress = 0
+        else:
+            bar.minimum = 0
+            bar.maximum = 100
+            bar.progress = progress
+        bar.textVisible = False
         app.style().drawControl(QStyle.ControlElement.CE_ProgressBar, bar, painter)

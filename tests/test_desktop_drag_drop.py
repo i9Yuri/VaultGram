@@ -91,6 +91,8 @@ def _send_drop(widget, pos: QPoint, mime: QMimeData, action=Qt.DropAction.MoveAc
             pos_f, action, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
         )
         QApplication.sendEvent(widget, drop)
+    else:
+        QApplication.sendEvent(widget, QDragLeaveEvent())
     return accepted
 
 
@@ -416,3 +418,110 @@ def test_compact_drag_pixmap_and_window_handle_mouse_navigation(app, tmp_path):
     finally:
         window.close()
         until(app, lambda: not window.isVisible())
+
+
+def test_internal_drop_entering_on_source_item_then_moving_to_folder(app, tmp_path):
+    window, controller, _ = _build_window(app, tmp_path)
+    closed = []
+    controller.closed.connect(lambda: closed.append(True))
+    try:
+        _seed_tree(app, window, controller, tmp_path)
+
+        # Fluxo real em lista: dragEnter acontece sobre o próprio arquivo (não-pasta),
+        # move passa por espaço inválido e entra sobre a pasta Destino, depois solta.
+        alpha_idx = next(
+            window.file_sort.index(r, 0)
+            for r in range(window.file_sort.rowCount())
+            if window.file_model.node(
+                window.file_sort.mapToSource(window.file_sort.index(r, 0))
+            ).name
+            == "alpha.txt"
+        )
+        mime_alpha = window.file_sort.mimeData([alpha_idx])
+        alpha_pos = _row_center(window.table, window.file_model, window.file_sort, "alpha.txt")
+        dest_pos = _row_center(window.table, window.file_model, window.file_sort, "Destino")
+
+        enter = QDragEnterEvent(
+            QPointF(alpha_pos),
+            Qt.DropAction.MoveAction,
+            mime_alpha,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(window.table.viewport(), enter)
+        assert enter.isAccepted()
+        assert window.table._drop_target is None
+
+        move_dest = QDragMoveEvent(
+            QPointF(dest_pos),
+            Qt.DropAction.MoveAction,
+            mime_alpha,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(window.table.viewport(), move_dest)
+        assert move_dest.isAccepted()
+        assert window.table._drop_target is not None
+
+        QApplication.sendEvent(
+            window.table.viewport(),
+            QDropEvent(
+                QPointF(dest_pos),
+                Qt.DropAction.MoveAction,
+                mime_alpha,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        until(app, lambda: all(n.name != "alpha.txt" for n in window.file_model.nodes))
+
+        # Fluxo real em grade: dragEnter sobre beta.txt -> dragMove sobre Destino -> drop
+        window.set_view("grid")
+        app.processEvents()
+        beta_idx = next(
+            window.file_sort.index(r, 0)
+            for r in range(window.file_sort.rowCount())
+            if window.file_model.node(
+                window.file_sort.mapToSource(window.file_sort.index(r, 0))
+            ).name
+            == "beta.txt"
+        )
+        mime_beta = window.file_sort.mimeData([beta_idx])
+        beta_pos = _row_center(window.grid, window.file_model, window.file_sort, "beta.txt")
+        dest_grid_pos = _row_center(window.grid, window.file_model, window.file_sort, "Destino")
+
+        enter_grid = QDragEnterEvent(
+            QPointF(beta_pos),
+            Qt.DropAction.MoveAction,
+            mime_beta,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(window.grid.viewport(), enter_grid)
+        assert enter_grid.isAccepted()
+
+        move_grid = QDragMoveEvent(
+            QPointF(dest_grid_pos),
+            Qt.DropAction.MoveAction,
+            mime_beta,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(window.grid.viewport(), move_grid)
+        assert move_grid.isAccepted()
+        assert window.grid._drop_target is not None
+
+        QApplication.sendEvent(
+            window.grid.viewport(),
+            QDropEvent(
+                QPointF(dest_grid_pos),
+                Qt.DropAction.MoveAction,
+                mime_beta,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        until(app, lambda: all(n.name != "beta.txt" for n in window.file_model.nodes))
+    finally:
+        window.close()
+        until(app, lambda: bool(closed))

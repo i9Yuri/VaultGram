@@ -44,8 +44,15 @@ from vaultgram.core.contracts import Change
 
 from .controller import ACTIVE, Listing, Route
 from .icons import icon
-from .models import FileModel, FileSortProxy, human_bytes
-from .pages import DetailsPanel, SettingsPage, TransferPage, concurrency_preference, downloads_path
+from .models import FileModel, FileSortProxy
+from .pages import (
+    DetailsPanel,
+    SettingsPage,
+    TransferDrawer,
+    TransferPage,
+    concurrency_preference,
+    downloads_path,
+)
 from .theme import apply_theme
 from .widgets import (
     BreadcrumbButton,
@@ -182,6 +189,8 @@ class VaultWindow(QMainWindow):
         self.details_panel = DetailsPanel()
         self.details_panel.hide()
         middle.addWidget(self.details_panel)
+        self.transfer_drawer = TransferDrawer()
+        content.addWidget(self.transfer_drawer)
         content.addWidget(self._footer())
 
     def _sidebar(self):
@@ -436,6 +445,8 @@ class VaultWindow(QMainWindow):
         controller.activity.connect(self._feedback)
         controller.closed.connect(self._finish_close)
         self.transfers.command.connect(self._transfer_command)
+        self.transfer_drawer.command.connect(self._transfer_command)
+        self.transfer_drawer.view_all.connect(lambda: self._set_route(Route("transfers")))
         self.details_panel.dismiss.connect(lambda: self.details_button.click())
         self.settings_page.theme_changed.connect(self._apply_theme)
         self.settings_page.view_changed.connect(self.set_view)
@@ -1126,6 +1137,7 @@ class VaultWindow(QMainWindow):
 
     def _command_changed(self, busy):
         self.transfers.set_busy(busy)
+        self.transfer_drawer.set_busy(busy)
         self._selection_changed()
         if busy:
             self._feedback("Aplicando a operação…")
@@ -1160,16 +1172,12 @@ class VaultWindow(QMainWindow):
 
     def _progress(self, progress):
         self.transfers.update_progress(progress)
+        self.transfer_drawer.update_progress(progress)
         active = sum(s.state in ACTIVE for s in progress.transfers)
         self.queue_indicator.setText(f"Transferências · {active}" if active else "Transferências")
-        metrics = []
-        if active:
-            metrics.append(
-                f"{human_bytes(progress.bytes_done)} / {human_bytes(progress.total)} na fila"
-            )
-        if progress.pending_changes:
-            metrics.append(f"Revisões a publicar: {progress.pending_changes}")
-        self.sync_state.setText(" · ".join(metrics))
+        self.sync_state.setText(
+            f"Revisões a publicar: {progress.pending_changes}" if progress.pending_changes else ""
+        )
         completed = {
             s.id for s in progress.transfers if s.direction == "down" and s.state == "done"
         }
@@ -1195,6 +1203,10 @@ class VaultWindow(QMainWindow):
             "Cancelar transferências?", "Os itens selecionados deixarão a fila de execução."
         ):
             self.controller.transfer_command(command, ids)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.transfer_drawer.update_window_height(self.height())
 
     def closeEvent(self, event):
         if self._close_ready:

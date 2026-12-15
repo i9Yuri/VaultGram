@@ -33,6 +33,8 @@ PATHS = {
     "download": "M12 4v12 M7 11l5 5 5-5 M5 17v3h14v-3",
     "plus": "M12 5v14 M5 12h14",
     "chevron": "m9 6 6 6-6 6",
+    "chevron-up": "m6 15 6-6 6 6",
+    "chevron-down": "m6 9 6 6 6-6",
     "close": "m6 6 12 12M18 6 6 18",
     "move": "M4 9v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3 M4 9V6h5l2 2h9m-5-3 5 3-5 3",
     "edit": "m5 16 12-12 3 3L8 19l-4 1z M15 6l3 3",

@@ -59,6 +59,20 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 - A movimentação reutiliza `controller.change([Change(..., "move", ...)])` sem retransmissão de volumes; conflitos de nome e ciclos seguem protegidos pelo catálogo SQLite. Validado com transporte simulado em `tests/test_desktop_drag_drop.py` (118 testes aprovados, sem sessão real do Telegram).
 - Pós-validação manual: centralizado `EmptyState.note` com `AlignHCenter`, substituído o arraste de linha inteira por pixmap compacto em `startDrag` (`build_drag_pixmap`), e ampliado o `eventFilter` da navegação lateral para `windowHandle()` e `Key_Back`/`Key_Forward` (com diagnóstico opcional `VAULTGRAM_MOUSE_DEBUG=1`).
 
+## Organização da central de transferências
+- `TransferPage` (`src/vaultgram/ui/pages.py`) e `TransferModel` (`src/vaultgram/ui/models.py`) agora organizam os 9 estados reais do núcleo em três abas (`QTabBar`): **Em andamento** (padrão, com contagem de itens não finalizados), **Concluídas** (`done`) e **Histórico** (`cancelled`, `failed`).
+- A classificação e a contagem atualizam automaticamente a cada `update_progress`, com estados vazios específicos por aba e preservação dos controles de pausa, retomada/`Tentar novamente` e cancelamento.
+
+## Detalhamento real das transferências
+- `TransferStatus` (`src/vaultgram/core/contracts.py`) expõe `stage`, `stage_detail` e `stage_determinate` (mantidos em memória por `Transfers` em `src/vaultgram/core/transfers.py`, sem alterar os 9 estados operacionais nem o esquema SQLite).
+- O núcleo emite etapas reais observáveis em upload (`preparing`, `preparing_volume`, `confirming_volume`, `uploading_volume`, `publishing_manifest`, `updating_catalog`, `done`) e download (`reading_manifest`, `verifying_checkpoint`, `downloading_volume`, `assembling`, `verifying_sha256`, `finalizing`, `done`).
+- A UI exibe percentual real, velocidade e ETA apenas em etapas determinadas; etapas não quantificáveis usam barra indeterminada com texto explicativo.
+- Pós-validação (Prompt 16.1): `TransferProgressDelegate` passou a desenhar texto (com 1 casa decimal abaixo de 10% e acima de 99%) separado acima de uma barra limpa (`54 px` de altura), cabeçalho da coluna 4 alterado para `Vol. concl.` com tooltip, resumo superior distingue `em execução` de `aguardando na fila` e `pausadas`, e `DropView.dragEnterEvent` passou a aceitar `INTERNAL_MIME` na entrada da view para que `dragMoveEvent` e `dropEvent` funcionem sobre pastas da listagem em lista e grade.
+
+## Painel inferior expansível de transferências
+- `TransferDrawer` (`src/vaultgram/ui/pages.py`) substitui o indicador de transferências do rodapé por uma barra clicável que expande suavemente (200 ms) para cima em até 35% da altura da janela, sem sair da página/pasta atual.
+- Exibe somente transferências não finalizadas (atualizadas em-place sem reconstruir widgets), com progresso determinado/indeterminado, controles individuais (`Pausar`, `Retomar`/`Tentar novamente`, `Cancelar`) sincronizados com `TransferPage`, e botão `Ver todas as transferências`. Corrigido `_DrawerRow` (Prompt 17.1) para dar `Expanding` + stretch ao nome do arquivo com elisão responsiva e tooltip completo. Validado com 128 testes aprovados (sem sessão real do Telegram).
+
 ## Auditoria de segurança (2026-12-14)
 Detalhes e evidências em `docs/SECURITY.md`. Resumo: sessão real ativa (3 interações, depois 0); banco TDLib cifrado; conexão só ao Telegram; nenhum segredo no Git. Corrigido: permissões frouxas (agora 0700/0600 + umask 077), log do TDLib nível 0, descarte de updates de outros chats, remoção do PoC antigo que aceitava qualquer chat, `Policy` no transporte (escrita só no canal permitido; sem apagar/editar). Novo: `validate logout`. Contrato para o próximo agente: toda nova operação do TDLib exige entrada explícita em `policy.py` e teste.
 

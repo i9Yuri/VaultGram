@@ -1,8 +1,17 @@
 """Painéis de detalhes, transferências e configuração."""
 
 from pathlib import Path
+from typing import ClassVar
 
-from PySide6.QtCore import QSettings, QSize, QStandardPaths, Qt, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPropertyAnimation,
+    QSettings,
+    QSize,
+    QStandardPaths,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QTextOption
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -12,21 +21,27 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHeaderView,
+    QLabel,
     QPlainTextEdit,
     QProgressBar,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
+    QTabBar,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
 from .controller import ACTIVE
+from .icons import icon
 from .models import (
+    STATES,
     TransferModel,
     TransferProgressDelegate,
     date_text,
     file_type,
+    format_percent,
     human_bytes,
     human_eta,
 )
@@ -140,6 +155,11 @@ class DetailsPanel(QWidget):
 
 class TransferPage(QWidget):
     command = Signal(str, object)
+    EMPTY_BY_GROUP: ClassVar[dict[str, str]] = {
+        "Em andamento": "Nenhuma transferência em andamento.",
+        "Concluídas": "Nenhuma transferência concluída.",
+        "Histórico": "Nenhuma transferência cancelada ou com falha.",
+    }
 
     def __init__(self):
         super().__init__()
@@ -150,10 +170,15 @@ class TransferPage(QWidget):
         self.total_bar.setFixedHeight(6)
         self.total_bar.hide()
         self.total_bar.setAccessibleName("Progresso agregado da fila")
-        self.filter = QComboBox()
-        self.filter.setAccessibleName("Filtrar transferências por estado")
-        self.filter.addItems(self.model.groups)
-        self.filter.currentTextChanged.connect(self._filter)
+        self.tabs = QTabBar()
+        self.tabs.setAccessibleName("Categorias de transferências")
+        self.tabs.setExpanding(False)
+        self.tabs.setDrawBase(False)
+        self._group_keys = tuple(self.model.groups)
+        for group in self._group_keys:
+            self.tabs.addTab(group)
+        self.tabs.setCurrentIndex(0)
+        self.tabs.currentChanged.connect(self._tab_changed)
         self.pause_button = button("Pausar", lambda: self._command("pause"))
         self.resume_button = button("Retomar", lambda: self._command("resume"))
         self.cancel_button = button("Cancelar", lambda: self._command("cancel"))
@@ -167,19 +192,19 @@ class TransferPage(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(45)
+        self.table.verticalHeader().setDefaultSectionSize(54)
         head = self.table.horizontalHeader()
         head.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         for col in (0, 2):
             head.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
-        for col, width in {1: 90, 3: 155, 4: 75, 5: 108, 6: 95}.items():
+        for col, width in {1: 86, 3: 195, 4: 88, 5: 108, 6: 95}.items():
             self.table.setColumnWidth(col, width)
         self.table.selectionModel().selectionChanged.connect(self._update_actions)
         self.empty = label(
             "Envios e downloads aparecem aqui quando entram na fila.", "muted", wrap=True
         )
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        bar = row(self.filter)
+        bar = row(self.tabs)
         bar.addStretch()
         for action in (self.pause_button, self.resume_button, self.cancel_button):
             bar.addWidget(action)
@@ -195,18 +220,19 @@ class TransferPage(QWidget):
         self._update_actions()
         self._visibility()
 
-    def _filter(self, group: str) -> None:
-        self.model.filter(group)
-        self._visibility()
-        self._update_actions()
+    def _tab_changed(self, index: int) -> None:
+        if 0 <= index < len(self._group_keys):
+            self.model.filter(self._group_keys[index])
+            self._visibility()
+            self._update_actions()
 
     def _visibility(self) -> None:
         empty = not self.model.rows
-        self.empty.setText(
-            "Nenhuma transferência neste filtro."
-            if self.model.all_rows
-            else "Envios e downloads aparecem aqui quando entram na fila."
-        )
+        if self.model.group == "Em andamento" and not self.model.all_rows:
+            text = "Envios e downloads aparecem aqui quando entram na fila."
+        else:
+            text = self.EMPTY_BY_GROUP.get(self.model.group, "Nenhuma transferência.")
+        self.empty.setText(text)
         self.table.setVisible(not empty)
         self.empty.setVisible(empty)
 
@@ -247,21 +273,407 @@ class TransferPage(QWidget):
 
     def update_progress(self, progress):
         self.model.replace(progress.transfers)
-        active = sum(s.state in ACTIVE for s in progress.transfers)
+        active_items = [s for s in progress.transfers if s.state in ACTIVE]
+        active = len(active_items)
+        self.tabs.setTabText(0, f"Em andamento ({active})" if active else "Em andamento")
         label_text = "Fila sem itens ativos"
         if active:
-            label_text = f"{active} na fila · {human_bytes(progress.bytes_done)} de {human_bytes(progress.total)}"
+            running_count = sum(1 for s in active_items if s.state == "running")
+            queued_count = sum(1 for s in active_items if s.state in {"queued", "retry"})
+            paused_count = sum(1 for s in active_items if s.state in {"paused", "pausing"})
+            cancelling_count = sum(1 for s in active_items if s.state == "cancelling")
+            counts = []
+            if running_count:
+                counts.append(
+                    "1 em execução" if running_count == 1 else f"{running_count} em execução"
+                )
+            if queued_count:
+                counts.append(
+                    "1 aguardando na fila"
+                    if queued_count == 1
+                    else f"{queued_count} aguardando na fila"
+                )
+            if paused_count:
+                counts.append("1 pausada" if paused_count == 1 else f"{paused_count} pausadas")
+            if cancelling_count:
+                counts.append(
+                    "1 cancelando" if cancelling_count == 1 else f"{cancelling_count} cancelando"
+                )
+            parts = [", ".join(counts)]
+            parts.append(f"{human_bytes(progress.bytes_done)} de {human_bytes(progress.total)}")
             if progress.current_speed:
-                label_text += f" · {human_bytes(progress.current_speed)}/s"
+                parts.append(f"{human_bytes(progress.current_speed)}/s")
             if progress.eta is not None:
-                label_text += f" · {human_eta(progress.eta)} restantes"
+                parts.append(f"{human_eta(progress.eta)} restantes")
+            label_text = " · ".join(parts)
         self.summary.setText(label_text)
-        self.total_bar.setValue(
-            min(100, progress.bytes_done * 100 // progress.total) if progress.total else 0
+        indeterminate = bool(active_items) and all(
+            s.state == "running" and not s.stage_determinate for s in active_items
         )
-        self.total_bar.setVisible(bool(active and progress.total))
+        if indeterminate:
+            self.total_bar.setRange(0, 0)
+        else:
+            self.total_bar.setRange(0, 100)
+            self.total_bar.setValue(
+                min(100, progress.bytes_done * 100 // progress.total) if progress.total else 0
+            )
+        self.total_bar.setVisible(bool(active and (progress.total or indeterminate)))
         self._visibility()
         self._update_actions()
+
+
+class _DrawerBar(QWidget):
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("drawerBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._pressed = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
+            self._pressed = False
+            if self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+            event.accept()
+            return
+        self._pressed = False
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _DrawerRow(QWidget):
+    command = Signal(str, object)
+
+    def __init__(self, status, *, busy: bool = False, parent=None):
+        super().__init__(parent)
+        self.setObjectName("drawerRow")
+        self.transfer_id = status.id
+        self._status = status
+
+        self.glyph = QLabel()
+        self.glyph.setFixedSize(18, 18)
+        self.name = label("", "")
+        self.name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.name.setMinimumWidth(90)
+        self._full_name = ""
+        self.direction = label("", "muted")
+        self.stage = label("", "muted")
+        self.stage.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.metrics = label("", "muted")
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(6)
+        self.bar.setMinimumWidth(110)
+
+        self.pause_button = button(
+            "Pausar", lambda: self.command.emit("pause", (self.transfer_id,))
+        )
+        self.resume_button = button(
+            "Retomar", lambda: self.command.emit("resume", (self.transfer_id,))
+        )
+        self.cancel_button = button(
+            "Cancelar", lambda: self.command.emit("cancel", (self.transfer_id,))
+        )
+        for btn in (self.pause_button, self.resume_button, self.cancel_button):
+            btn.setMinimumHeight(26)
+
+        info = QVBoxLayout()
+        info.setContentsMargins(0, 0, 0, 0)
+        info.setSpacing(3)
+        top = row(self.glyph, self.name, self.direction, spacing=8)
+        top.setStretch(1, 1)
+        top.addWidget(self.stage)
+        bottom = row(self.bar, self.metrics, spacing=10)
+        bottom.setStretch(0, 1)
+        info.addLayout(top)
+        info.addLayout(bottom)
+
+        outer = row(spacing=10)
+        outer.setContentsMargins(14, 8, 14, 8)
+        outer.addLayout(info, 1)
+        outer.addWidget(self.pause_button)
+        outer.addWidget(self.resume_button)
+        outer.addWidget(self.cancel_button)
+        self.setLayout(outer)
+        self.update_status(status, busy=busy)
+
+    def _apply_elided_name(self) -> None:
+        avail = self.name.width()
+        if avail > 0:
+            self.name.setText(
+                self.name.fontMetrics().elidedText(
+                    self._full_name, Qt.TextElideMode.ElideMiddle, avail
+                )
+            )
+        else:
+            self.name.setText(self._full_name)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_elided_name()
+
+    def update_status(self, status, *, busy: bool = False) -> None:
+        self._status = status
+        self.glyph.setPixmap(
+            icon("upload" if status.direction == "up" else "download", "#739abf").pixmap(16, 16)
+        )
+        self._full_name = status.name or "Transferência"
+        self.name.setToolTip(self._full_name)
+        self._apply_elided_name()
+        self.direction.setText("Envio" if status.direction == "up" else "Download")
+
+        indeterminate = status.state == "running" and not status.stage_determinate
+        if status.state == "running" and status.stage_detail:
+            stage_text = status.stage_detail
+        elif status.state == "retry" and status.error == "send_unconfirmed":
+            stage_text = "Aguardando confirmação do Telegram"
+        else:
+            stage_text = STATES.get(status.state, status.state)
+        self.stage.setText(stage_text)
+
+        if indeterminate:
+            self.bar.setRange(0, 0)
+            self.metrics.setText("Em processamento…")
+        else:
+            pct_int, pct_text = format_percent(status.bytes_done, status.total, status.state)
+            self.bar.setRange(0, 100)
+            self.bar.setValue(pct_int)
+            parts = [f"{pct_text} · {human_bytes(status.bytes_done)} / {human_bytes(status.total)}"]
+            if status.current_speed:
+                parts.append(f"{human_bytes(status.current_speed)}/s")
+            if status.eta is not None:
+                parts.append(human_eta(status.eta))
+            self.metrics.setText(" · ".join(parts))
+
+        blocked = status.error == "interrupt_unconfirmed"
+        can_pause = not busy and not blocked and status.state in {"queued", "running", "retry"}
+        can_resume = not busy and not blocked and status.state in {"paused", "retry"}
+        can_cancel = (
+            not busy and not blocked and status.state in (ACTIVE | {"failed"}) - {"cancelling"}
+        )
+        self.pause_button.setVisible(can_pause)
+        self.pause_button.setEnabled(can_pause)
+        self.resume_button.setVisible(can_resume)
+        self.resume_button.setEnabled(can_resume)
+        self.resume_button.setText("Tentar novamente" if status.state == "retry" else "Retomar")
+        self.cancel_button.setVisible(can_cancel)
+        self.cancel_button.setEnabled(can_cancel)
+
+
+class TransferDrawer(QWidget):
+    command = Signal(str, object)
+    view_all = Signal()
+    toggled = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("transferDrawer")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._expanded = False
+        self._busy = False
+        self._window_height = 880
+        self._rows: dict[int, _DrawerRow] = {}
+
+        # Corpo expansível (acima da barra clicável)
+        self.body = QWidget()
+        self.body.setObjectName("drawerBody")
+        self.body.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.body.setMaximumHeight(0)
+        self.body.setVisible(False)
+        body_layout = QVBoxLayout(self.body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+
+        header = QWidget()
+        header.setObjectName("drawerHeader")
+        header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        header_row = row(label("Em andamento", "subhead"))
+        header_row.setContentsMargins(14, 7, 14, 7)
+        header_row.addStretch()
+        self.view_all_button = button("Ver todas as transferências", lambda: self.view_all.emit())
+        self.view_all_button.setMinimumHeight(26)
+        header_row.addWidget(self.view_all_button)
+        header.setLayout(header_row)
+        body_layout.addWidget(header)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_container = QWidget()
+        self.list_layout = QVBoxLayout(self.list_container)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setSpacing(0)
+        self.empty = label("Nenhuma transferência em andamento.", "muted", wrap=True)
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty.setContentsMargins(14, 18, 14, 18)
+        self.list_layout.addWidget(self.empty)
+        self.list_layout.addStretch(1)
+        self.scroll.setWidget(self.list_container)
+        body_layout.addWidget(self.scroll, 1)
+
+        # Barra inferior clicável (sempre visível)
+        self.bar = _DrawerBar()
+        self.bar.setAccessibleName("Painel inferior de transferências")
+        self.bar.clicked.connect(self.toggle)
+        self.bar_icon = QLabel()
+        self.bar_icon.setFixedSize(18, 18)
+        self.bar_icon.setPixmap(icon("transfers", "#739abf").pixmap(16, 16))
+        self.summary = label("Nenhuma transferência em andamento", "muted")
+        self.total_bar = QProgressBar()
+        self.total_bar.setTextVisible(False)
+        self.total_bar.setFixedHeight(5)
+        self.total_bar.setFixedWidth(140)
+        self.total_bar.hide()
+        self.chevron = QLabel()
+        self.chevron.setFixedSize(16, 16)
+        self.chevron.setPixmap(icon("chevron-up", "#b2bccb").pixmap(14, 14))
+
+        bar_layout = row(self.bar_icon, self.summary, spacing=9)
+        bar_layout.setContentsMargins(24, 6, 24, 6)
+        bar_layout.addStretch()
+        bar_layout.addWidget(self.total_bar)
+        bar_layout.addWidget(self.chevron)
+        self.bar.setLayout(bar_layout)
+
+        self._animation = QPropertyAnimation(self.body, b"maximumHeight", self)
+        self._animation.setDuration(200)
+        self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._animation.finished.connect(self._on_animation_finished)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self.body)
+        root.addWidget(self.bar)
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
+
+    def _target_height(self) -> int:
+        cap = max(160, int(self._window_height * 0.35))
+        if not self._rows:
+            return min(cap, 118)
+        content_h = 44 + sum(max(58, r.sizeHint().height()) for r in self._rows.values())
+        return min(cap, max(120, content_h))
+
+    def update_window_height(self, height: int) -> None:
+        self._window_height = max(400, height)
+        if self._expanded and self._animation.state() != QPropertyAnimation.State.Running:
+            self.body.setMaximumHeight(self._target_height())
+
+    def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
+        if self._expanded == expanded:
+            return
+        self._expanded = expanded
+        self.chevron.setPixmap(
+            icon("chevron-down" if expanded else "chevron-up", "#b2bccb").pixmap(14, 14)
+        )
+        self._animation.stop()
+        if expanded:
+            self.body.setVisible(True)
+        target = self._target_height() if expanded else 0
+        if animate and QApplication.isEffectEnabled(Qt.UIEffect.UI_AnimateTooltip):
+            self._animation.setStartValue(self.body.maximumHeight())
+            self._animation.setEndValue(target)
+            self._animation.start()
+        else:
+            self.body.setMaximumHeight(target)
+            if not expanded:
+                self.body.setVisible(False)
+        self.toggled.emit(expanded)
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    def _on_animation_finished(self) -> None:
+        if not self._expanded:
+            self.body.setVisible(False)
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        for item in self._rows.values():
+            item.update_status(item._status, busy=busy)
+
+    def update_progress(self, progress) -> None:
+        unfinished_states = ACTIVE | {"pausing", "cancelling"}
+        items = [s for s in reversed(progress.transfers) if s.state in unfinished_states]
+        wanted_ids = [s.id for s in items]
+
+        # Remove apenas itens finalizados (sem reconstruir o painel inteiro)
+        for tid in list(self._rows):
+            if tid not in wanted_ids:
+                widget = self._rows.pop(tid)
+                self.list_layout.removeWidget(widget)
+                widget.deleteLater()
+
+        for pos, status in enumerate(items):
+            if status.id in self._rows:
+                row_widget = self._rows[status.id]
+                row_widget.update_status(status, busy=self._busy)
+            else:
+                row_widget = _DrawerRow(status, busy=self._busy)
+                row_widget.command.connect(self.command)
+                self._rows[status.id] = row_widget
+                self.list_layout.insertWidget(pos + 1, row_widget)
+
+        self.empty.setVisible(not items)
+        if self._expanded and self._animation.state() != QPropertyAnimation.State.Running:
+            self.body.setMaximumHeight(self._target_height())
+
+        if not items:
+            self.summary.setText("Nenhuma transferência em andamento")
+            self.total_bar.hide()
+            return
+
+        running_count = sum(1 for s in items if s.state == "running")
+        queued_count = sum(1 for s in items if s.state in {"queued", "retry"})
+        paused_count = sum(1 for s in items if s.state in {"paused", "pausing"})
+        label_parts = [
+            f"{len(items)} não finalizada" if len(items) == 1 else f"{len(items)} não finalizadas"
+        ]
+        if running_count:
+            stage = next(
+                (s.stage_detail for s in items if s.state == "running" and s.stage_detail), ""
+            )
+            if stage:
+                label_parts.append(stage)
+        elif paused_count and not queued_count:
+            label_parts.append("Pausada" if paused_count == 1 else f"{paused_count} pausadas")
+        elif queued_count:
+            label_parts.append("Aguardando na fila")
+
+        indeterminate = all(s.state == "running" and not s.stage_determinate for s in items)
+        if indeterminate:
+            self.total_bar.setRange(0, 0)
+        else:
+            pct_int, pct_text = format_percent(progress.bytes_done, progress.total)
+            self.total_bar.setRange(0, 100)
+            self.total_bar.setValue(pct_int)
+            label_parts.append(
+                f"{pct_text} ({human_bytes(progress.bytes_done)} / {human_bytes(progress.total)})"
+            )
+        if progress.current_speed and not indeterminate:
+            label_parts.append(f"{human_bytes(progress.current_speed)}/s")
+        self.summary.setText(" · ".join(label_parts))
+        self.total_bar.setVisible(bool(progress.total or indeterminate))
 
 
 class SettingsPage(QWidget):

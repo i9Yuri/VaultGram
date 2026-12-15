@@ -91,6 +91,9 @@ class TransferStatus:
     name: str = ""
     volumes_done: int = 0
     total_volumes: int = 0
+    stage: str = ""
+    stage_detail: str = ""
+    stage_determinate: bool = True
 
 
 @dataclass(frozen=True)

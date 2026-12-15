@@ -18,8 +18,15 @@ Prova de conceito **100% validada** na conta real, usando `libtdjson.so.1.8.72` 
 
 Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8.72 exige `inputDocument` envolvendo `inputFileLocal` (e não `inputFileLocal` direto, que causava `400 InputFile is not specified`). Etapas dependentes em `validate.py` agora usam `StepSkipped` quando falta pré-requisito.
 
+## Núcleo v1 (2026-12-14)
+- Implementado o fluxo vertical em `src/vaultgram/core/`: catálogo SQLite migrável, operações em lote, lixeira, busca, fila persistente, SHA-256 por volume e por arquivo, remontagem atômica, journal remoto, snapshots e recuperação. O adaptador real em `src/vaultgram/transport/` reutiliza a sessão e o cliente TDLib existentes.
+- Validado com transporte simulado: upload/download multivolume, pausa, perda de resposta, interrupção de worker, recuperação sem o SQLite, divergência de journal, tombstones, integridade e concorrência. A suíte passou com 88 testes, incluindo os 59 da PoC. Ruff check e format aprovados. O teste avulso com origem esparsa de 2.000.000.017 bytes gerou volumes de 2.000.000.000 e 17 bytes, reconstruiu o catálogo em um banco novo e remontou com SHA-256 idêntico (43,70 s e pico de RSS de 27.432 KiB).
+- Integração nova: `.venv/bin/python -m vaultgram.transport.smoke --vaultgram-test`. A tentativa neste sandbox devolveu `profile_read_only` na checagem de escrita do perfil local, antes da abertura da sessão. O teste real do núcleo continua pendente.
+- Limites atuais: exclusão física remota, recuperação de arquivos sem revisão publicada, compactação e automatização de snapshots e perfil de produção. A garantia de deduplicação após um envio ambíguo depende de ele aparecer no histórico remoto. Contrato em `docs/CORE_API.md`.
+- O commit foi bloqueado por `.git/index.lock` em filesystem somente leitura. As alterações estão no diretório de trabalho de VaultGram.
+
 ## Auditoria de segurança (2026-12-14)
-Detalhes e evidências em `docs/SECURITY.md`. Resumo: sessão real ativa (3 interações, depois 0); banco TDLib cifrado; conexão só ao Telegram; nenhum segredo no Git. Corrigido: permissões frouxas (agora 0700/0600 + umask 077), log do TDLib nível 0, descarte de updates de outros chats, remoção do PoC antigo que aceitava qualquer chat, `Policy` no transporte (escrita só no canal permitido; sem apagar/editar). Novo: `validate logout`. Risco residual em substituição: `tdjson_ctypes.py` (`ctypes` sobre `libtdjson.so` oficial) e `scripts/build_tdlib.sh` (commit `13dc0eb1222c037858df722cb0141ec436bb23b2`, Release `-j8`) estão prontos e testados (56 testes). Falta instalar `gperf` (`sudo dnf install -y gperf`) e rodar `./scripts/build_tdlib.sh` para validar a biblioteca oficial e remover `tdjson` de `pyproject.toml`. Contrato para o próximo agente: toda nova operação do TDLib exige entrada explícita em `policy.py` e teste.
+Detalhes e evidências em `docs/SECURITY.md`. Resumo: sessão real ativa (3 interações, depois 0); banco TDLib cifrado; conexão só ao Telegram; nenhum segredo no Git. Corrigido: permissões frouxas (agora 0700/0600 + umask 077), log do TDLib nível 0, descarte de updates de outros chats, remoção do PoC antigo que aceitava qualquer chat, `Policy` no transporte (escrita só no canal permitido; sem apagar/editar). Novo: `validate logout`. Contrato para o próximo agente: toda nova operação do TDLib exige entrada explícita em `policy.py` e teste.
 
 ## Bug de autenticação corrigido (2026-12-14)
 - Sintoma: `validate login` travava sem saída. Causa raiz: o TDLib não emite nenhum evento (nem `authorizationStateWaitTdlibParameters`) até receber a 1ª requisição; `authenticate()` esperava esse estado antes de enviar algo. Reproduzido com `tdjson` real (receive sem enviar → `None`; após `getOption` → estados chegam).
@@ -63,21 +70,10 @@ Obter credenciais: entre em https://my.telegram.org com seu telefone, "API devel
 - Catálogo remoto = snapshot + journal + manifestos em chat dedicado.
 - Repo git é o monorepo `../`; `AGENTS.md` local substituiu o symlink do global (o global segue valendo).
 
-## Contratos para o próximo agente
-`docs/ARCHITECTURE.md` seções 3 a 5 (Transport, Catalog, TransferEngine, RecoveryService, esquema SQLite, manifestos). Código reutilizável já existente: `poc/volumes.py` (split/reassemble/manifesto), `poc/events.py` (legendas `VG1`, envio pendente→final, referência de documento), `poc/metrics.py`, cliente `Td` em `poc/tdlib_poc.py` (vira `TdlibTransport`).
-
-## Critérios de aceitação do núcleo (Fase 2)
-1. Todos os passos de `validate` com `ok: true` na conta real (pré-requisito).
-2. `Catalog` SQLite conforme esquema, migrável, com journal de operações; renomear/mover não toca em volumes.
-3. `TransferEngine` retoma após kill -9 sem duplicar volumes (checagem por legenda).
-4. Divisão/remontagem com `FakeTransport`: arquivo > 2 GB sintético (esparso) com hash igual, sem rede nos testes.
-5. Erros tipados (`FloodWait`, `NetworkError`...) com backoff; sem contornar limites.
-6. `core` sem imports de Qt/`tdjson`; pytest e ruff verdes.
-
-## Próximos passos
-1. Você roda os 5 comandos; me avise e eu leio `results/*.json`, corrijo bugs da PoC, registro "Resultados reais" e promovo [D]→[V] em `ARCHITECTURE.md`.
-2. Você decide sobre o isolamento do Git.
-3. Fase 2 (núcleo) só depois do item 1.
+## Continuação
+1. Execute a integração pequena do núcleo com a sessão existente no canal VaultGram Test e registre a evidência real.
+2. Valide um arquivo acima de 2 GB e o uso de disco durante a retomada no TDLib.
+3. Defina o protocolo de exclusão física e a coleta de órfãos com autorização verificável antes de acrescentar qualquer permissão de remoção de mensagens.
 
 ## Regras críticas para IAs
 Nunca expor/commitar segredos ou sessões; nunca ler chats não escolhidos nem alterar grupos existentes; commitar só caminhos de `VaultGram/`.

@@ -63,3 +63,9 @@ Permitidas pela política (`src/vaultgram/poc/policy.py`): login (`setTdlibParam
 2. Manual (não exige o VaultGram): Telegram → Configurações → Dispositivos → "VaultGram PoC" → Encerrar sessão. Para encerrar todas as outras: "Encerrar todas as outras sessões".
 3. Depois: `rm -rf ~/.local/share/vaultgram/tdlib_db ~/.local/share/vaultgram/tdlib_files ~/.config/vaultgram/tdlib.key`.
 4. O `api_hash` não dá acesso à conta; se quiser descartá-lo, apague `~/.config/vaultgram/credentials.json`. Se houver suspeita de comprometimento do telefone/2FA, altere a senha 2FA em Privacidade e Segurança.
+
+## Núcleo v1
+
+`VaultTestPolicy` mantém a política de negação por padrão e exige o único canal configurado. A sessão verifica o título `VaultGram Test`, o tipo canal e ausência de username público ou conversação vinculada antes das operações do núcleo. O download confere canal, mensagem, ID único, legenda e hashes. O adaptador aceita apenas documentos identificados com `VG1`. O perfil `simulation` usa outro transporte e outra identidade de banco. O perfil de produção continua indisponível.
+
+`purge(confirm=True)` remove do catálogo somente a subárvore identificada na lixeira. O tombstone é reaplicado na reconstrução. A política continua negando `deleteMessages`, edição, criação de canal e revogação de sessão no adaptador do núcleo. A limpeza opcional via `deleteFile` se refere à cópia local recém-baixada e autorizada no cache do TDLib.

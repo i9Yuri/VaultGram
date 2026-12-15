@@ -1,0 +1,369 @@
+"""Catálogo transacional e journal local. O SQLite nunca faz chamadas de rede."""
+
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import unicodedata
+import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, fields
+from pathlib import Path
+
+from .contracts import Change, Node, VaultError
+
+MIGRATIONS = (
+    """
+    CREATE TABLE node(
+        id TEXT PRIMARY KEY, parent_id TEXT REFERENCES node(id) DEFERRABLE INITIALLY DEFERRED,
+        kind TEXT NOT NULL CHECK(kind IN ('folder','file')), name TEXT NOT NULL,
+        name_key TEXT NOT NULL, size INTEGER CHECK(size >= 0), sha256 TEXT, mime TEXT,
+        state TEXT NOT NULL CHECK(state IN ('uploading','ready')), manifest TEXT,
+        favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1)), trashed_at INTEGER,
+        created_at INTEGER NOT NULL, modified_at INTEGER NOT NULL, opened_at INTEGER
+    );
+    CREATE UNIQUE INDEX sibling ON node(COALESCE(parent_id,''), name_key) WHERE trashed_at IS NULL;
+    CREATE INDEX node_parent ON node(parent_id);
+    CREATE VIRTUAL TABLE node_fts USING fts5(name, tokenize='unicode61');
+    CREATE TRIGGER node_insert AFTER INSERT ON node BEGIN
+        INSERT INTO node_fts(rowid,name) VALUES(new.rowid,new.name);
+    END;
+    CREATE TRIGGER node_delete AFTER DELETE ON node BEGIN
+        DELETE FROM node_fts WHERE rowid=old.rowid;
+    END;
+    CREATE TRIGGER node_rename AFTER UPDATE OF name ON node BEGIN
+        UPDATE node_fts SET name=new.name WHERE rowid=new.rowid;
+    END;
+    CREATE VIEW visible AS
+      WITH RECURSIVE tree(id) AS (
+        SELECT id FROM node WHERE parent_id IS NULL AND trashed_at IS NULL
+        UNION ALL
+        SELECT n.id FROM node n JOIN tree t ON n.parent_id=t.id WHERE n.trashed_at IS NULL
+      ) SELECT id FROM tree;
+    CREATE TABLE journal(
+        seq INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, prev TEXT NOT NULL,
+        op TEXT NOT NULL, payload TEXT NOT NULL, remote_message_id INTEGER
+    );
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """,
+    """
+    CREATE TABLE transfer(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL REFERENCES node(id)
+            ON DELETE CASCADE,
+        direction TEXT NOT NULL CHECK(direction IN ('up','down')),
+        state TEXT NOT NULL CHECK(state IN ('queued','running','paused','retry','failed','done',
+                                           'cancelled')),
+        path TEXT NOT NULL, source_signature TEXT, volume_size INTEGER NOT NULL,
+        checkpoint INTEGER NOT NULL DEFAULT 0, bytes_done INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+        active_seconds REAL NOT NULL DEFAULT 0, error TEXT, command TEXT
+    );
+    CREATE INDEX transfer_queue ON transfer(state,retry_at,id);
+    CREATE UNIQUE INDEX transfer_dest ON transfer(path) WHERE direction='down'
+      AND state IN ('queued','running','paused','retry');
+    CREATE TABLE volume(
+        node_id TEXT NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+        idx INTEGER NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, ref TEXT,
+        PRIMARY KEY(node_id,idx)
+    );
+    """,
+)
+NODE_FIELDS = tuple(f.name for f in fields(Node))
+RECORD_FIELDS = (*NODE_FIELDS, "manifest")
+
+
+def name_key(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or name in {".", ".."}
+        or any(char in name for char in ("/", "\\", "\0"))
+        or len(name) > 255
+    ):
+        raise VaultError("invalid_name", "Nome inválido.")
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def encode(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def node_from(row: sqlite3.Row) -> Node:
+    return Node(**{key: bool(row[key]) if key == "favorite" else row[key] for key in NODE_FIELDS})
+
+
+class Catalog:
+    def __init__(self, path: Path):
+        self.path = path.resolve()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._file = os.open(
+            str(self.path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            try:
+                fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise VaultError("busy", "Catálogo em uso.") from None
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+            self._db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+            self._db.row_factory = sqlite3.Row
+            self._db.execute("PRAGMA foreign_keys=ON")
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=FULL")
+            version = self._db.execute("PRAGMA user_version").fetchone()[0]
+            if version > len(MIGRATIONS):
+                raise VaultError("schema_version", "Versão do catálogo não suportada.")
+            for index in range(version, len(MIGRATIONS)):
+                self._db.executescript(
+                    f"BEGIN IMMEDIATE;{MIGRATIONS[index]} PRAGMA user_version={index + 1};COMMIT;"
+                )
+        except BaseException:
+            if hasattr(self, "_db"):
+                self._db.close()
+            os.close(self._file)
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+            os.close(self._file)
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
+
+    @staticmethod
+    def require(db: sqlite3.Connection, node_id: str, *, visible: bool = False) -> sqlite3.Row:
+        query = "SELECT * FROM node WHERE id=?"
+        if visible:
+            query += " AND id IN (SELECT id FROM visible) AND state='ready'"
+        row = db.execute(query, (node_id,)).fetchone()
+        if row is None:
+            raise VaultError("not_found", "Objeto não encontrado.")
+        return row
+
+    @classmethod
+    def require_parent(cls, db: sqlite3.Connection, parent_id: str | None) -> None:
+        if parent_id is not None and cls.require(db, parent_id, visible=True)["kind"] != "folder":
+            raise VaultError("invalid_parent", "O destino precisa ser uma pasta ativa.")
+
+    @staticmethod
+    def put(db: sqlite3.Connection, record: dict) -> None:
+        keys = (*RECORD_FIELDS, "name_key")
+        values = [record[key] for key in RECORD_FIELDS]
+        values.append(name_key(record["name"]))
+        columns = ",".join(keys)
+        placeholders = ",".join("?" for _ in keys)
+        updates = ",".join(f"{key}=excluded.{key}" for key in keys if key != "id")
+        db.execute(
+            f"INSERT INTO node({columns}) VALUES({placeholders}) "
+            f"ON CONFLICT(id) DO UPDATE SET {updates}",
+            values,
+        )
+
+    @classmethod
+    def create(
+        cls,
+        db: sqlite3.Connection,
+        name: str,
+        parent_id: str | None,
+        *,
+        size: int | None = None,
+        mime: str | None = None,
+    ) -> str:
+        cls.require_parent(db, parent_id)
+        now = time.time_ns()
+        node_id = uuid.uuid4().hex
+        file = size is not None
+        node = Node(
+            node_id,
+            parent_id,
+            "file" if file else "folder",
+            name,
+            size,
+            None,
+            mime,
+            "uploading" if file else "ready",
+            False,
+            None,
+            now,
+            now,
+            None,
+        )
+        cls.put(db, {**asdict(node), "manifest": None})
+        return node_id
+
+    @classmethod
+    def record(cls, db: sqlite3.Connection, op: str, ids: Sequence[str], deleted=()) -> None:
+        rows = [cls.require(db, node_id) for node_id in dict.fromkeys(ids)]
+        payload = encode(
+            {
+                "nodes": [{key: row[key] for key in RECORD_FIELDS} for row in rows],
+                "deleted": list(deleted),
+            }
+        )
+        head = db.execute("SELECT seq,token FROM journal ORDER BY seq DESC LIMIT 1").fetchone()
+        db.execute(
+            "INSERT INTO journal(seq,token,prev,op,payload) VALUES(?,?,?,?,?)",
+            (
+                head["seq"] + 1 if head else 1,
+                uuid.uuid4().hex,
+                head["token"] if head else "",
+                op,
+                payload,
+            ),
+        )
+
+    @contextmanager
+    def names(self):
+        try:
+            yield
+        except sqlite3.IntegrityError as exc:
+            if "sibling" not in str(exc):
+                raise
+            raise VaultError("name_conflict", "Nome em conflito na pasta.") from None
+
+    def mkdir(self, name: str, parent_id: str | None = None) -> str:
+        with self.names(), self.transaction() as db:
+            node_id = self.create(db, name, parent_id)
+            self.record(db, "mkdir", [node_id])
+            return node_id
+
+    def get(self, node_id: str) -> Node:
+        with self.transaction() as db:
+            return node_from(self.require(db, node_id))
+
+    def _query(self, sql: str, args: tuple = ()) -> list[Node]:
+        with self.transaction() as db:
+            return [node_from(row) for row in db.execute(sql, args)]
+
+    def list(self, parent_id: str | None = None) -> list[Node]:
+        with self.transaction() as db:
+            self.require_parent(db, parent_id)
+            return [
+                node_from(row)
+                for row in db.execute(
+                    "SELECT * FROM node WHERE parent_id IS ? AND trashed_at IS NULL "
+                    "AND state='ready' ORDER BY kind DESC,name_key,id",
+                    (parent_id,),
+                )
+            ]
+
+    def search(self, text: str, limit: int = 100) -> list[Node]:
+        words = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", text), re.UNICODE)
+        if not words:
+            return []
+        query = " AND ".join(f'"{word}"*' for word in words)
+        return self._query(
+            "SELECT n.* FROM node_fts f JOIN node n ON f.rowid=n.rowid "
+            "WHERE node_fts MATCH ? AND n.state='ready' AND n.id IN (SELECT id FROM visible) "
+            "ORDER BY rank,n.name_key,n.id LIMIT ?",
+            (query, min(max(limit, 0), 1000)),
+        )
+
+    def favorites(self) -> list[Node]:
+        return self._query(
+            "SELECT * FROM node WHERE favorite=1 AND state='ready' "
+            "AND id IN (SELECT id FROM visible) ORDER BY name_key,id"
+        )
+
+    def recents(self, limit: int = 50) -> list[Node]:
+        return self._query(
+            "SELECT * FROM node WHERE opened_at IS NOT NULL AND state='ready' "
+            "AND id IN (SELECT id FROM visible) ORDER BY opened_at DESC,id LIMIT ?",
+            (min(max(limit, 0), 1000),),
+        )
+
+    def trash(self) -> list[Node]:
+        return self._query(
+            "SELECT * FROM node WHERE trashed_at IS NOT NULL AND state='ready' "
+            "AND (parent_id IS NULL OR parent_id IN (SELECT id FROM visible)) "
+            "ORDER BY trashed_at DESC,id"
+        )
+
+    @staticmethod
+    def subtree(db: sqlite3.Connection, node_id: str) -> list[str]:
+        return [
+            row[0]
+            for row in db.execute(
+                "WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL "
+                "SELECT n.id FROM node n JOIN tree ON n.parent_id=tree.id) SELECT id FROM tree",
+                (node_id,),
+            )
+        ]
+
+    def change(self, changes: Sequence[Change]) -> None:
+        if not changes:
+            return
+        with self.names(), self.transaction() as db:
+            for change in changes:
+                self._change(db, change)
+            self.record(db, "batch", [change.node_id for change in changes])
+
+    def _change(self, db: sqlite3.Connection, change: Change) -> None:
+        action, value = change.action, change.value
+        row = self.require(db, change.node_id, visible=action != "restore")
+        now = time.time_ns()
+        if action == "rename":
+            update = {"name": value, "name_key": name_key(value)}
+        elif action == "move":
+            self.require_parent(db, value)
+            if value is not None and value in self.subtree(db, change.node_id):
+                raise VaultError("cycle", "Mover o objeto criaria um ciclo.")
+            update = {"parent_id": value}
+        elif action == "trash":
+            update = {"trashed_at": now}
+        elif action == "restore":
+            if row["trashed_at"] is None or row["state"] != "ready":
+                raise VaultError("invalid_state", "Objeto fora da lixeira.")
+            self.require_parent(db, row["parent_id"])
+            update = {"trashed_at": None}
+        elif action == "favorite" and type(value) is bool:
+            update = {"favorite": value}
+        elif action == "open":
+            update = {"opened_at": now}
+        else:
+            raise VaultError("invalid_change", "Alteração inválida.")
+        assignments = ",".join(f"{key}=?" for key in update)
+        db.execute(
+            f"UPDATE node SET {assignments},modified_at=? WHERE id=?",
+            (*update.values(), now, change.node_id),
+        )
+
+    def purge(self, node_id: str, *, confirm: bool = False) -> None:
+        if confirm is not True:
+            raise VaultError("confirmation_required", "Exclusão exige confirmação explícita.")
+        with self.transaction() as db:
+            row = self.require(db, node_id)
+            if row["trashed_at"] is None or row["state"] != "ready":
+                raise VaultError("invalid_state", "Exclusão exige um objeto na lixeira.")
+            ids = self.subtree(db, node_id)
+            for item in ids:
+                active = db.execute(
+                    "SELECT 1 FROM transfer WHERE node_id=? "
+                    "AND state IN ('queued','running','paused','retry')",
+                    (item,),
+                ).fetchone()
+                if active:
+                    raise VaultError("busy", "Há transferências ativas na lixeira.")
+            self.record(db, "purge", [], ids)
+            db.executemany("DELETE FROM node WHERE id=?", ((item,) for item in reversed(ids)))

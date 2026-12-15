@@ -44,7 +44,7 @@ class _UploadFakeBackend:
                 {
                     "@type": "updateMessageSendSucceeded",
                     "old_message_id": 1001,
-                    "message": {"id": 2002},
+                    "message": {"id": 2002, "chat_id": req["chat_id"]},
                 }
             )
         elif kind == "getMessage":

@@ -66,6 +66,13 @@ def harden_permissions(paths: list[Path]) -> None:
             p.chmod(0o700 if p.is_dir() else 0o600)
 
 
+class TdRequestError(RuntimeError):
+    def __init__(self, request: str, code: int, message: str) -> None:
+        super().__init__(f"{request}: {code} {message}")
+        self.code = code
+        self.message = message
+
+
 class Td:
     """Cliente TDLib síncrono mínimo sobre a interface JSON."""
 
@@ -84,6 +91,8 @@ class Td:
         self.updates: list[dict] = []
         self.files: dict[int, dict] = {}
         self.file_events: list[dict] = []
+        self.progress_observer = None
+        self.retain_file_events = True
         # O TDLib fica mudo (nem authorizationStateWaitTdlibParameters) até a 1ª requisição.
         self._send({"@type": "getOption", "name": "version"})
 
@@ -107,7 +116,7 @@ class Td:
                 continue
             if msg.get("@extra") == extra:
                 if msg["@type"] == "error":
-                    raise RuntimeError(f"{req['@type']}: {msg['code']} {msg['message']}")
+                    raise TdRequestError(req["@type"], msg["code"], msg["message"])
                 self.policy.harvest(msg)
                 return msg
             self._on_update(msg)
@@ -118,6 +127,10 @@ class Td:
             self.conn_state = msg["state"]["@type"]
         if msg["@type"] == "updateFile":
             f = msg["file"]
+            if not self.retain_file_events:
+                if self.progress_observer is not None and f["id"] in self.policy.allowed_files:
+                    self.progress_observer(f)
+                return
             self.files[f["id"]] = f
             self.file_events.append(
                 {
@@ -131,12 +144,19 @@ class Td:
                 }
             )
 
+    def _keep(self, msg: dict) -> bool:
+        kind = msg["@type"]
+        if kind in {"updateMessageSendSucceeded", "updateMessageSendFailed"}:
+            return msg.get("message", {}).get("chat_id") in self.policy.allowed_chats
+        return not kind.startswith("update") or kind in KEEP_UPDATES
+
     def _on_update(self, msg: dict) -> None:
         # O TDLib entrega updates de TODAS as conversas da conta; só guardamos os necessários.
-        if msg["@type"].startswith("update") and msg["@type"] not in KEEP_UPDATES:
+        if not self._keep(msg):
             return
         self._track(msg)
-        self.updates.append(msg)
+        if msg["@type"] != "updateFile" or self.retain_file_events:
+            self.updates.append(msg)
 
     def pump_until(self, predicate, timeout: float = TIMEOUT):
         """Processa eventos (primeiro o backlog) até predicate(evento) devolver não-None."""
@@ -146,7 +166,7 @@ class Td:
                 msg = self.updates.pop(0)
             else:
                 msg = self._recv()
-                if msg is None:
+                if msg is None or not self._keep(msg):
                     continue
                 self._track(msg)
             result = predicate(msg)
@@ -183,7 +203,15 @@ def log(text: str) -> None:
     print(f"[auth] {text}", flush=True)
 
 
-def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0) -> int:
+def authenticate(
+    td: Td,
+    api_id: int,
+    api_hash: str,
+    state_timeout: float = 60.0,
+    *,
+    prompt=None,
+    report=None,
+) -> int:
     """Autentica e devolve quantas interações (telefone/código/senha) foram necessárias.
 
     Só imprime nomes de estados e códigos de erro do TDLib, nunca dados digitados.
@@ -191,6 +219,12 @@ def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0
     prompts = 0
     auth_extras: set[str] = set()
     last = "nenhum"
+    notify = log if report is None else report
+
+    def answer(kind: str, label: str) -> str:
+        if prompt is not None:
+            return prompt(kind).strip()
+        return (input(label) if kind == "phone" else getpass.getpass(label)).strip()
 
     def send(req: dict) -> None:
         auth_extras.add(td._send(req))
@@ -221,7 +255,7 @@ def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0
             send(
                 {
                     "@type": "setAuthenticationPhoneNumber",
-                    "phone_number": input("Telefone (+55...): ").strip(),
+                    "phone_number": answer("phone", "Telefone (+55...): "),
                 }
             )
         elif st == "authorizationStateWaitCode":
@@ -229,13 +263,16 @@ def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0
             send(
                 {
                     "@type": "checkAuthenticationCode",
-                    "code": getpass.getpass("Código recebido: ").strip(),
+                    "code": answer("code", "Código recebido: "),
                 }
             )
         elif st == "authorizationStateWaitPassword":
             prompts += 1
             send(
-                {"@type": "checkAuthenticationPassword", "password": getpass.getpass("Senha 2FA: ")}
+                {
+                    "@type": "checkAuthenticationPassword",
+                    "password": answer("password", "Senha 2FA: "),
+                }
             )
         elif st in ("authorizationStateClosed", "authorizationStateLoggingOut"):
             raise AuthError(f"Sessão encerrada ({st}).")
@@ -252,10 +289,10 @@ def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0
         if t == "error" and msg.get("@extra") in auth_extras:
             return ("error", msg["code"], msg["message"])
         if t == "updateConnectionState":
-            log(f"conexão: {msg['state']['@type']}")
+            notify(f"conexão: {msg['state']['@type']}")
         return None
 
-    log("iniciando TDLib...")
+    notify("iniciando TDLib...")
     while True:
         try:
             ev = td.pump_until(event, timeout=state_timeout)
@@ -266,7 +303,9 @@ def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0
             ) from None
         if ev[0] == "error":
             _, code, message = ev
-            log(f"erro do TDLib: {code} {message}")
+            notify(
+                f"erro do TDLib: {code} {message}" if report is None else f"erro do TDLib: {code}"
+            )
             if message in RETRYABLE and last in (
                 "authorizationStateWaitCode",
                 "authorizationStateWaitPassword",
@@ -275,7 +314,7 @@ def authenticate(td: Td, api_id: int, api_hash: str, state_timeout: float = 60.0
                 continue
             raise AuthError(f"{code} {message}")
         last = ev[1]
-        log(f"estado: {last}")
+        notify(f"estado: {last}")
         if last == "authorizationStateReady":
             return prompts
         handle(last)

@@ -7,8 +7,15 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
+from time import monotonic
 
-from vaultgram.core.contracts import MessageRef, Progress, RemoteDocument, VaultError
+from vaultgram.core.contracts import (
+    MessageRef,
+    Progress,
+    RemoteDocument,
+    TransferControl,
+    VaultError,
+)
 from vaultgram.poc.events import document_ref, parse_caption, send_outcome
 from vaultgram.poc.policy import Forbidden, Policy
 from vaultgram.poc.tdlib_poc import (
@@ -20,18 +27,52 @@ from vaultgram.poc.tdlib_poc import (
     authenticate,
     load_credentials,
 )
+from vaultgram.poc.volumes import CHUNK
 
 TEST_CHAT = CONFIG_DIR / "test_chat.json"
 TIMEOUT = 3600
+PUBLICATION_TIMEOUT = 20
 
 
 class VaultTestPolicy(Policy):
     def __init__(self, chat_id: int):
         super().__init__(allowed_chats={chat_id})
         self.group_id: int | None = None
+        self.preliminary_path: str | None = None
+        self.preliminary_id: int | None = None
+        self.download_id: int | None = None
 
     def check(self, req: dict) -> None:
         kind = req["@type"]
+        if (
+            kind == "preliminaryUploadFile"
+            and self.preliminary_path
+            and req
+            == {
+                "@type": kind,
+                "file": {"@type": "inputFileLocal", "path": self.preliminary_path},
+                "file_type": {"@type": "fileTypeDocument"},
+                "priority": 16,
+            }
+        ):
+            return
+        if (
+            kind == "cancelPreliminaryUploadFile"
+            and self.preliminary_id
+            and req
+            == {
+                "@type": kind,
+                "file_id": self.preliminary_id,
+            }
+        ):
+            return
+        if (
+            kind == "cancelDownloadFile"
+            and self.download_id
+            and self.download_id in self.allowed_files
+            and req == {"@type": kind, "file_id": self.download_id, "only_if_pending": False}
+        ):
+            return
         if (
             kind == "getRemoteFile"
             or (
@@ -44,6 +85,12 @@ class VaultTestPolicy(Policy):
             )
         ):
             raise Forbidden("Operação fora do perfil VaultGram Test.")
+        if kind == "sendMessage":
+            file = req["input_message_content"].get("document", {}).get("document", {})
+            if file.get("@type") == "inputFileId" and (
+                self.preliminary_id is None or file.get("id") != self.preliminary_id
+            ):
+                raise Forbidden("Arquivo preliminar não pertence à operação ativa.")
         super().check(req)
 
 
@@ -79,8 +126,15 @@ class TdlibTransport:
         self._lock = RLock()
 
     @contextmanager
-    def _operation(self):
-        with self._lock:
+    def _operation(self, control: TransferControl | None = None):
+        if control is None:
+            self._lock.acquire()
+        else:
+            while not self._lock.acquire(timeout=0.2):
+                control.check()
+        try:
+            if control is not None:
+                control.check()
             try:
                 yield
             except TdRequestError as exc:
@@ -91,9 +145,13 @@ class TdlibTransport:
                 raise VaultError(
                     "forbidden", "Operação fora do armazenamento autorizado."
                 ) from None
-            finally:
-                self._td.progress_observer = None
-                self._td.policy.allowed_files.clear()
+        finally:
+            self._td.progress_observer = None
+            self._td.policy.allowed_files.clear()
+            self._td.policy.preliminary_path = None
+            self._td.policy.preliminary_id = None
+            self._td.policy.download_id = None
+            self._lock.release()
 
     @staticmethod
     def _doc(msg: dict) -> RemoteDocument | None:
@@ -113,25 +171,117 @@ class TdlibTransport:
             MessageRef(ref["chat_id"], ref["message_id"], ref["unique_id"]), caption, ref["size"]
         )
 
-    def _call(self, kind: str, **params) -> dict:
-        return self._td.call({"@type": kind, "chat_id": self.chat_id, **params})
+    def _call(
+        self, kind: str, *, control: TransferControl | None = None, timeout=None, **params
+    ) -> dict:
+        return self._td.call(
+            {"@type": kind, "chat_id": self.chat_id, **params},
+            **({"check": control.check} if control else {}),
+            **({"timeout": timeout} if timeout is not None else {}),
+        )
+
+    def _cancel_file(self, request: dict) -> None:
+        try:
+            if self._td.call(request, timeout=15).get("@type") == "ok":
+                return
+        except (TdRequestError, TimeoutError, Forbidden):
+            pass
+        raise VaultError(
+            "interrupt_unconfirmed", "TDLib não confirmou a interrupção da transferência."
+        )
+
+    @staticmethod
+    def _check_ambiguous_send(progress: Progress) -> None:
+        if isinstance(progress, TransferControl):
+            try:
+                progress.check()
+            except VaultError:
+                raise VaultError(
+                    "interrupt_unconfirmed", "TDLib ainda não confirmou o resultado do envio."
+                ) from None
+
+    def _preupload(self, source: dict, size: int, control: TransferControl) -> dict:
+        control.check()
+        self._td.policy.preliminary_path = source["path"]
+        try:
+            file = self._td.call(
+                {
+                    "@type": "preliminaryUploadFile",
+                    "file": source,
+                    "file_type": {"@type": "fileTypeDocument"},
+                    "priority": 16,
+                }
+            )
+        except TimeoutError:
+            self._check_ambiguous_send(control)
+            raise
+        file_id = file["id"]
+        self._td.policy.preliminary_id = file_id
+        active = False
+
+        def ready(info: dict, *, update=False) -> bool:
+            nonlocal active
+            remote = info.get("remote", {})
+            uploaded = remote.get("uploaded_size", 0)
+            control(uploaded, size)
+            if remote.get("is_uploading_completed") or uploaded >= size:
+                return True
+            if update and active and not remote.get("is_uploading_active"):
+                raise VaultError("network", "O upload preliminar terminou antes do fim do volume.")
+            active = bool(remote.get("is_uploading_active"))
+            return False
+
+        def uploaded(update: dict):
+            if update["@type"] == "updateFile" and update["file"]["id"] == file_id:
+                return True if ready(update["file"], update=True) else None
+            return None
+
+        try:
+            if not ready(file):
+                self._td.pump_until(uploaded, timeout=TIMEOUT, check=control.check)
+            control.check()
+        except (VaultError, TimeoutError):
+            self._cancel_file({"@type": "cancelPreliminaryUploadFile", "file_id": file_id})
+            raise
+        return {"@type": "inputFileId", "id": file_id}
 
     def send(self, path: Path, caption: str, progress: Progress) -> RemoteDocument:
         if not parse_caption(caption):
             raise VaultError("forbidden", "Documento sem identificação do VaultGram.")
-        with self._operation():
-            sent = self._call(
-                "sendMessage",
-                input_message_content={
-                    "@type": "inputMessageDocument",
-                    "document": {
-                        "@type": "inputDocument",
-                        "document": {"@type": "inputFileLocal", "path": str(path.resolve())},
-                        "disable_content_type_detection": True,
+        control = progress if isinstance(progress, TransferControl) else None
+        with self._operation(control):
+            source = {"@type": "inputFileLocal", "path": str(path.resolve())}
+            if control:
+                source = self._preupload(source, path.stat().st_size, control)
+                try:
+                    control.before_publish()
+                except VaultError:
+                    self._cancel_file(
+                        {"@type": "cancelPreliminaryUploadFile", "file_id": source["id"]}
+                    )
+                    raise
+            try:
+                sent = self._call(
+                    "sendMessage",
+                    timeout=PUBLICATION_TIMEOUT,
+                    input_message_content={
+                        "@type": "inputMessageDocument",
+                        "document": {
+                            "@type": "inputDocument",
+                            "document": source,
+                            "disable_content_type_detection": True,
+                        },
+                        "caption": {"@type": "formattedText", "text": caption},
                     },
-                    "caption": {"@type": "formattedText", "text": caption},
-                },
-            )
+                )
+            except TdRequestError as exc:
+                if control and exc.code in {400, 401, 403, 429}:
+                    control.publication_failed()
+                raise
+            except TimeoutError:
+                raise VaultError(
+                    "send_unconfirmed", "Resposta de publicação indisponível."
+                ) from None
             message = sent
             if sent.get("sending_state"):
                 pending_id = sent["id"]
@@ -149,23 +299,34 @@ class TdlibTransport:
                     return update if result else None
 
                 self._td.progress_observer = sample
-                update = self._td.pump_until(outcome, timeout=TIMEOUT)
+                # A publicação já começou. Aguarde o ID definitivo sem apagar a mensagem.
+                try:
+                    update = self._td.pump_until(outcome, timeout=PUBLICATION_TIMEOUT)
+                except TimeoutError:
+                    raise VaultError(
+                        "send_unconfirmed", "Confirmação de publicação indisponível."
+                    ) from None
                 if update["@type"] == "updateMessageSendFailed":
+                    if control:
+                        control.publication_failed()
                     error = update["error"]
                     raise translate_error(error["code"], error["message"])
                 message = update["message"]
             doc = self._doc(message)
             if doc is None or doc.ref.chat_id != self.chat_id or doc.caption != caption:
-                raise VaultError("remote_identity", "O Telegram não confirmou o documento enviado.")
+                raise VaultError(
+                    "send_unconfirmed", "O Telegram não confirmou o documento enviado."
+                )
             progress(doc.size, doc.size)
             return doc
 
     def download(self, ref: MessageRef, caption: str, dest: Path, progress: Progress) -> None:
         if ref.chat_id != self.chat_id or ref.message_id <= 0:
             raise VaultError("forbidden", "Referência fora do armazenamento autorizado.")
-        with self._operation():
+        control = progress if isinstance(progress, TransferControl) else None
+        with self._operation(control):
             try:
-                message = self._call("getMessage", message_id=ref.message_id)
+                message = self._call("getMessage", message_id=ref.message_id, control=control)
             except TdRequestError as exc:
                 raise translate_error(exc.code, exc.message, lookup=True) from None
             doc = self._doc(message)
@@ -180,17 +341,32 @@ class TdlibTransport:
                     progress(update.get("local", {}).get("downloaded_size", 0), doc.size)
 
             self._td.progress_observer = sample
-            result = self._td.call(
-                {
-                    "@type": "downloadFile",
-                    "file_id": file_id,
-                    "priority": 16,
-                    "offset": 0,
-                    "limit": 0,
-                    "synchronous": True,
-                },
-                timeout=TIMEOUT,
-            )
+            self._td.policy.download_id = file_id
+            try:
+                result = self._td.call(
+                    {
+                        "@type": "downloadFile",
+                        "file_id": file_id,
+                        "priority": 16,
+                        "offset": 0,
+                        "limit": 0,
+                        "synchronous": True,
+                    },
+                    timeout=TIMEOUT,
+                    **({"check": control.check} if control else {}),
+                )
+            except (VaultError, TimeoutError) as error:
+                if control and (
+                    isinstance(error, TimeoutError) or error.code in {"paused", "cancelled"}
+                ):
+                    self._cancel_file(
+                        {
+                            "@type": "cancelDownloadFile",
+                            "file_id": file_id,
+                            "only_if_pending": False,
+                        }
+                    )
+                raise
             local = result.get("local", {})
             if not local.get("is_downloading_completed") or not local.get("path"):
                 raise VaultError("network", "Download incompleto no TDLib.")
@@ -199,18 +375,33 @@ class TdlibTransport:
                 (DATA_DIR / "tdlib_files").resolve()
             ):
                 raise VaultError("forbidden", "Arquivo retornado fora do cache do TDLib.")
-            try:
+            if control:
+                with path.open("rb") as source, dest.open("wb") as target:
+                    while block := source.read(CHUNK):
+                        control.check()
+                        target.write(block)
+            else:
                 shutil.copyfile(path, dest)
-                progress(doc.size, doc.size)
-            finally:
-                if not cached and local.get("can_be_deleted"):
-                    self._td.call({"@type": "deleteFile", "file_id": file_id})
+            progress(doc.size, doc.size)
+            if not cached and local.get("can_be_deleted"):
+                self._td.call({"@type": "deleteFile", "file_id": file_id})
 
-    def _history(self) -> Iterator[dict]:
+    def _history(
+        self, control: TransferControl | None = None, deadline: float | None = None
+    ) -> Iterator[dict]:
         cursor = 0
         while True:
+            timeout = None if deadline is None else deadline - monotonic()
+            if timeout is not None and timeout <= 0:
+                raise TimeoutError("getChatHistory")
             page = self._call(
-                "getChatHistory", from_message_id=cursor, offset=0, limit=100, only_local=False
+                "getChatHistory",
+                control=control,
+                timeout=timeout,
+                from_message_id=cursor,
+                offset=0,
+                limit=100,
+                only_local=False,
             ).get("messages", [])
             self._td.policy.allowed_files.clear()
             messages = [
@@ -230,9 +421,15 @@ class TdlibTransport:
                     yield doc
 
     def find(self, caption: str) -> RemoteDocument | None:
+        return self.find_controlled(caption, None)
+
+    def find_controlled(
+        self, caption: str, control: TransferControl | None
+    ) -> RemoteDocument | None:
         pending = False
-        with self._operation():
-            for message in self._history():
+        rejected = False
+        with self._operation(control):
+            for message in self._history(control, monotonic() + PUBLICATION_TIMEOUT):
                 if message.get("content", {}).get("caption", {}).get("text") != caption:
                     continue
                 if doc := self._doc(message):
@@ -241,8 +438,12 @@ class TdlibTransport:
                     "@type"
                 ) == "messageSendingStatePending":
                     pending = True
+                if (message.get("sending_state") or {}).get("@type") == "messageSendingStateFailed":
+                    rejected = True
         if pending:
             raise VaultError("network", "O Telegram ainda processa o envio anterior.")
+        if rejected:
+            raise VaultError("send_rejected", "A TDLib registrou o envio como falho.")
         return None
 
 

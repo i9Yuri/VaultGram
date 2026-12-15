@@ -12,7 +12,16 @@ from threading import RLock
 from vaultgram.poc.events import parse_caption
 
 from .catalog import RECORD_FIELDS, Catalog, encode
-from .contracts import MAX_VOLUME, Config, MessageRef, RemoteDocument, Transport, VaultError
+from .contracts import (
+    MAX_VOLUME,
+    Config,
+    MessageRef,
+    Progress,
+    RemoteDocument,
+    TransferControl,
+    Transport,
+    VaultError,
+)
 
 MAX_METADATA = 16 << 20
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -73,6 +82,22 @@ class RemoteStore:
         row = db.execute("SELECT value FROM meta WHERE key='flood_until'").fetchone()
         return float(row[0]) if row else 0.0
 
+    def has_catalog(self) -> bool:
+        def inspect():
+            for doc in self.transport.documents():
+                cap = parse_caption(doc.caption)
+                if (
+                    cap
+                    and doc.ref.chat_id == self.config.chat_id
+                    and cap.get("ns") == self.config.namespace
+                    and cap.get("t") in ("ops", "snapshot")
+                    and cap.get("u") != "0-"
+                ):
+                    return True
+            return False
+
+        return self.call(inspect)
+
     def call(self, fn, *args):
         with self.catalog.transaction() as db:
             until = self.blocked_until(db)
@@ -106,7 +131,54 @@ class RemoteStore:
             {"v": 1, "t": kind, "ns": self.config.namespace, "u": key, "h": digest}
         )
 
-    def publish(self, kind: str, key: str, payload: dict) -> MessageRef:
+    def find(self, caption: str, progress: Progress) -> RemoteDocument | None:
+        with self.catalog.transaction() as db:
+            uncertain = db.execute(
+                "SELECT 1 FROM meta WHERE key=?", ("flight:" + caption,)
+            ).fetchone()
+        if isinstance(progress, TransferControl):
+            progress.check()
+        lookup = getattr(self.transport, "find_controlled", None)
+        try:
+            doc = (
+                self.call(lookup, caption, progress)
+                if lookup and isinstance(progress, TransferControl)
+                else self.call(self.transport.find, caption)
+            )
+        except VaultError as exc:
+            if exc.code == "send_rejected":
+                with self.catalog.transaction() as db:
+                    db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
+                return None
+            if not uncertain or exc.code != "network":
+                raise
+            doc = None
+        if doc is None and uncertain:
+            raise VaultError("send_unconfirmed", "Aguardando confirmação remota do envio.")
+        return doc
+
+    def send(self, path: Path, caption: str, progress: Progress) -> RemoteDocument:
+        check = progress.check if isinstance(progress, TransferControl) else lambda: None
+
+        def mark():
+            check()
+            with self.catalog.transaction() as db:
+                db.execute(
+                    "INSERT INTO meta VALUES(?,?)",
+                    ("flight:" + caption, parse_caption(caption)["u"]),
+                )
+
+        def reject():
+            with self.catalog.transaction() as db:
+                db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
+
+        return self.call(
+            self.transport.send, path, caption, TransferControl(progress, check, mark, reject)
+        )
+
+    def publish(
+        self, kind: str, key: str, payload: dict, progress: Progress = ignore_progress
+    ) -> MessageRef:
         raw = encode(payload).encode()
         if len(raw) > MAX_METADATA:
             raise VaultError("metadata_size", "Documento do catálogo excede o limite.")
@@ -119,15 +191,16 @@ class RemoteStore:
                 db.execute("INSERT INTO meta VALUES(?, '')", (marker,))
             elif row[0]:
                 return MessageRef(**json.loads(row[0]))
-        found = self.call(self.transport.find, caption) if row is not None else None
+        found = self.find(caption, progress) if row is not None else None
         if found is None:
             with tempfile.TemporaryDirectory(prefix="vaultgram-meta-") as work:
                 path = Path(work) / f"{kind}.{key}.json"
                 path.write_bytes(raw)
-                found = self.call(self.transport.send, path, caption, ignore_progress)
+                found = self.send(path, caption, progress)
         ref = self.check(found, caption, len(raw))
         with self.catalog.transaction() as db:
             db.execute("UPDATE meta SET value=? WHERE key=?", (encode(vars(ref)), marker))
+            db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
         return ref
 
     def read(self, doc: RemoteDocument, cap: dict) -> dict:

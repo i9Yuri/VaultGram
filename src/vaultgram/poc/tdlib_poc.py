@@ -107,11 +107,15 @@ class Td:
         raw = self._td.td_receive(timeout)
         return json.loads(raw) if raw else None
 
-    def call(self, req: dict, timeout: float = TIMEOUT) -> dict:
+    def call(self, req: dict, timeout: float = TIMEOUT, *, check=None) -> dict:
+        if check is not None:
+            check()
         extra = self._send(req)
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            msg = self._recv()
+            if check is not None:
+                check()
+            msg = self._recv(0.2) if check is not None else self._recv()
             if msg is None:
                 continue
             if msg.get("@extra") == extra:
@@ -158,14 +162,16 @@ class Td:
         if msg["@type"] != "updateFile" or self.retain_file_events:
             self.updates.append(msg)
 
-    def pump_until(self, predicate, timeout: float = TIMEOUT):
+    def pump_until(self, predicate, timeout: float = TIMEOUT, *, check=None):
         """Processa eventos (primeiro o backlog) até predicate(evento) devolver não-None."""
         end = time.monotonic() + timeout
         while time.monotonic() < end:
+            if check is not None:
+                check()
             if self.updates:
                 msg = self.updates.pop(0)
             else:
-                msg = self._recv()
+                msg = self._recv(0.2) if check is not None else self._recv()
                 if msg is None or not self._keep(msg):
                     continue
                 self._track(msg)

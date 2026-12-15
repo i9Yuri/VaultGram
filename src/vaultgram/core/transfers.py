@@ -9,18 +9,24 @@ import stat
 import tempfile
 import time
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock, RLock
 
-from vaultgram.poc.events import build_caption
+from vaultgram.poc.events import build_caption, parse_caption
 from vaultgram.poc.volumes import CHUNK, Volume, build_manifest, sha256_file
 
 from .catalog import Catalog, encode
-from .contracts import MessageRef, QueueProgress, TransferStatus, VaultError
-from .remote import RemoteStore, validate_manifest
+from .contracts import MessageRef, QueueProgress, TransferControl, TransferStatus, VaultError
+from .remote import RemoteStore, ignore_progress, validate_manifest
 
 ACTIVE = ("queued", "running", "paused", "retry")
+STOPPING = {"paused": "pausing", "cancelled": "cancelling"}
+TRANSFER_ROWS = (
+    "SELECT t.*,n.size,n.manifest,n.parent_id,n.name,n.mime,n.created_at "
+    "FROM transfer t JOIN node n ON n.id=t.node_id"
+)
 
 
 def signature(st: os.stat_result) -> str:
@@ -45,12 +51,8 @@ class Transfers:
         self._progress_lock = RLock()
         self._live: dict[int, tuple[int, float, int, float, float]] = {}
         self._events: deque[TransferStatus] = deque(maxlen=1024)
+        self._recover_workers()
         with catalog.transaction() as db:
-            db.execute(
-                """UPDATE transfer SET state=CASE command WHEN 'paused' THEN 'paused'
-                        WHEN 'cancelled' THEN 'cancelled' ELSE 'queued' END, command=NULL
-                   WHERE state='running'"""
-            )
             db.execute(
                 "UPDATE node SET trashed_at=? WHERE state='uploading' AND trashed_at IS NULL "
                 "AND id IN (SELECT node_id FROM transfer WHERE direction='up' AND state='cancelled')",
@@ -68,6 +70,65 @@ class Transfers:
             except OSError:
                 # Falha de limpeza não altera o estado confirmado do download.
                 pass
+
+    def _recover_workers(self) -> None:
+        # Executado sem workers, na abertura do catálogo ou sob o lock da fila.
+        with self.catalog.transaction() as db:
+            legacy = (
+                db.execute(
+                    "INSERT OR IGNORE INTO meta VALUES('publication_tracking_v1','1')"
+                ).rowcount
+                == 1
+            )
+            rows = db.execute(
+                """SELECT t.*,n.size FROM transfer t JOIN node n ON n.id=t.node_id
+                   WHERE t.state='running' OR
+                         (t.state='failed' AND t.error='interrupt_unconfirmed')"""
+            ).fetchall()
+            for row in rows:
+                node_id = row["node_id"]
+                if legacy and self.config.environment == "test" and row["direction"] == "up":
+                    # Bancos antigos gravavam o volume antes de distinguir preparação de publicação.
+                    limit = row["volume_size"]
+                    count = (row["size"] + limit - 1) // limit
+                    for volume in db.execute(
+                        "SELECT idx,sha256 FROM volume WHERE node_id=? AND ref IS NULL", (node_id,)
+                    ):
+                        caption = build_caption(node_id, volume["idx"], count, volume["sha256"])
+                        db.execute(
+                            "INSERT OR IGNORE INTO meta VALUES(?,?)", ("flight:" + caption, node_id)
+                        )
+                    db.execute(
+                        """INSERT OR IGNORE INTO meta
+                           SELECT 'flight:' || substr(key,6), ? FROM meta
+                           WHERE key LIKE 'send:VG1 %' AND value=''
+                             AND json_extract(substr(key,10),'$.t')='manifest'
+                             AND json_extract(substr(key,10),'$.u')=?""",
+                        (node_id, node_id),
+                    )
+                pending = row["direction"] == "up" and self._has_publication(db, node_id)
+                db.execute(
+                    "UPDATE transfer SET state=?,command=?,error=NULL,retry_at=0 WHERE id=?",
+                    (
+                        "retry" if pending else row["command"] or "queued",
+                        row["command"] if pending else None,
+                        row["id"],
+                    ),
+                )
+                if not pending and row["direction"] == "up" and row["command"] == "cancelled":
+                    db.execute(
+                        "UPDATE node SET trashed_at=? WHERE id=? AND state='uploading'",
+                        (time.time_ns(), node_id),
+                    )
+
+    @staticmethod
+    def _has_publication(db, node_id: str) -> bool:
+        return (
+            db.execute(
+                "SELECT 1 FROM meta WHERE value=? AND key LIKE 'flight:%' LIMIT 1", (node_id,)
+            ).fetchone()
+            is not None
+        )
 
     def enqueue_upload(self, path: Path, parent_id: str | None, name: str | None) -> int:
         with self.catalog.names(), self.catalog.transaction() as db:
@@ -118,39 +179,39 @@ class Transfers:
                 return db.execute(
                     "INSERT INTO transfer(node_id,direction,state,path,volume_size) "
                     "VALUES(?,'down','queued',?,?)",
-                    (node_id, str(dest.resolve()), self.config.volume_size),
+                    (node_id, str(dest.resolve()), json.loads(node["manifest"])["volume_size"]),
                 ).lastrowid
         except sqlite3.IntegrityError:
             raise VaultError("destination_busy", "Destino já está na fila.") from None
 
     @staticmethod
     def _select(db, tid: int):
-        row = db.execute(
-            "SELECT t.*,n.size,n.manifest,n.parent_id,n.name,n.mime,n.created_at "
-            "FROM transfer t JOIN node n ON n.id=t.node_id WHERE t.id=?",
-            (tid,),
-        ).fetchone()
+        row = db.execute(TRANSFER_ROWS + " WHERE t.id=?", (tid,)).fetchone()
         if row is None:
             raise VaultError("not_found", "Transferência não encontrada.")
         return row
 
     def _status(self, row) -> TransferStatus:
         done, average, current = row["bytes_done"], 0.0, 0.0
+        state = row["state"]
         with self._progress_lock:
             active = self._live.get(row["id"])
         seconds = row["active_seconds"]
-        if active and row["state"] == "running":
+        if active and state == "running":
             done, sampled, _, rate, started = active
             done = max(done, row["bytes_done"])
             seconds += time.monotonic() - started
             current = rate if time.monotonic() - sampled <= 4 else 0.0
+            if row["command"] in STOPPING:
+                state = STOPPING[row["command"]]
+                current = 0.0
         if seconds:
             average = done / seconds
         return TransferStatus(
             row["id"],
             row["node_id"],
             row["direction"],
-            row["state"],
+            state,
             done,
             row["size"],
             current,
@@ -158,6 +219,9 @@ class Transfers:
             max(0, row["size"] - done) / current if current else None,
             row["error"],
             row["retry_at"],
+            row["name"],
+            row["checkpoint"],
+            (row["size"] + row["volume_size"] - 1) // row["volume_size"],
         )
 
     def status(self, tid: int) -> TransferStatus:
@@ -166,10 +230,14 @@ class Transfers:
 
     def progress(self) -> QueueProgress:
         with self.catalog.transaction() as db:
-            ids = [row[0] for row in db.execute("SELECT id FROM transfer ORDER BY id")]
-            statuses = tuple(self._status(self._select(db, tid)) for tid in ids)
+            statuses = tuple(
+                self._status(row) for row in db.execute(TRANSFER_ROWS + " ORDER BY t.id")
+            )
             blocked = self.remote.blocked_until(db)
-        relevant = [status for status in statuses if status.state in ACTIVE]
+            pending_changes = db.execute(
+                "SELECT COUNT(*) FROM journal WHERE remote_message_id IS NULL"
+            ).fetchone()[0]
+        relevant = [status for status in statuses if status.state in (*ACTIVE, *STOPPING.values())]
         done = sum(s.bytes_done for s in relevant)
         total = sum(s.total for s in relevant)
         speed = sum(s.current_speed for s in relevant)
@@ -181,6 +249,7 @@ class Transfers:
             sum(s.average_speed for s in relevant),
             max(0, total - done) / speed if speed else None,
             blocked,
+            pending_changes,
         )
 
     def events(self) -> list[TransferStatus]:
@@ -211,7 +280,11 @@ class Transfers:
         with self.catalog.transaction() as db:
             row = self._select(db, tid)
             state = row["state"]
+            if row["error"] == "interrupt_unconfirmed":
+                raise VaultError("invalid_state", "Reabra a sessão para concluir a interrupção.")
             if action == "queued" and state in ("paused", "retry", "failed"):
+                if row["command"] == "cancelled":
+                    raise VaultError("invalid_state", "O cancelamento ainda está em reconciliação.")
                 db.execute(
                     "UPDATE transfer SET state='queued',command=NULL,retry_at=0,attempts=0,error=NULL "
                     "WHERE id=?",
@@ -226,8 +299,13 @@ class Transfers:
             elif (action == "cancelled" and state in (*ACTIVE, "failed")) or (
                 action == "paused" and state in ("queued", "retry")
             ):
-                db.execute("UPDATE transfer SET state=?,command=NULL WHERE id=?", (action, tid))
-                if action == "cancelled":
+                pending = row["direction"] == "up" and self._has_publication(db, row["node_id"])
+                command = "cancelled" if row["command"] == "cancelled" else action
+                db.execute(
+                    "UPDATE transfer SET state=?,command=?,retry_at=0 WHERE id=?",
+                    ("retry" if pending else command, command if pending else None, tid),
+                )
+                if command == "cancelled" and not pending:
                     cleanup = row
             else:
                 raise VaultError("invalid_state", "Comando fora do estado permitido.")
@@ -248,24 +326,34 @@ class Transfers:
 
     def _stop(self, tid: int) -> None:
         with self.catalog.transaction() as db:
-            command = self._select(db, tid)["command"]
+            command = db.execute("SELECT command FROM transfer WHERE id=?", (tid,)).fetchone()[0]
         if command:
             raise VaultError(command, "Transferência interrompida pelo usuário.")
 
-    def run_ready(self) -> list[TransferStatus]:
+    def _control(self, tid: int, base: int, size: int) -> TransferControl:
+        return TransferControl(
+            lambda done, _: self._sample(tid, base + min(size, max(0, done))),
+            lambda: self._stop(tid),
+        )
+
+    def run_ready(self, stop_requested: Callable[[], bool] | None = None) -> list[TransferStatus]:
         if not self._run_lock.acquire(blocking=False):
             raise VaultError("busy", "Fila em execução.")
         try:
+            self._recover_workers()
             with ThreadPoolExecutor(max_workers=self.config.concurrency) as pool:
-                executions = [pool.submit(self._worker) for _ in range(self.config.concurrency)]
+                executions = [
+                    pool.submit(self._worker, stop_requested)
+                    for _ in range(self.config.concurrency)
+                ]
                 ids = sorted(tid for future in executions for tid in future.result())
             return [self.status(tid) for tid in ids]
         finally:
             self._run_lock.release()
 
-    def _worker(self) -> list[int]:
+    def _worker(self, stop_requested: Callable[[], bool] | None) -> list[int]:
         visited = []
-        while True:
+        while stop_requested is None or not stop_requested():
             with self.catalog.transaction() as db:
                 now = time.time()
                 if self.remote.blocked_until(db) > now:
@@ -285,6 +373,7 @@ class Transfers:
                 row = self._select(db, tid)
             visited.append(tid)
             self._execute(row)
+        return visited
 
     def _execute(self, row) -> None:
         tid = row["id"]
@@ -292,9 +381,20 @@ class Transfers:
         with self._progress_lock:
             self._live[tid] = row["bytes_done"], started, row["bytes_done"], 0.0, started
         self._emit(tid)
+        try:
+            self._run_job(row, started)
+        finally:
+            with self._progress_lock:
+                self._live.pop(tid, None)
+        self._emit(tid)
+
+    def _run_job(self, row, started: float) -> None:
+        tid = row["id"]
         error = None
         try:
             if row["direction"] == "up":
+                self._reconcile_publications(row)
+                self._stop(tid)
                 self._upload(row)
             else:
                 self._download(row)
@@ -302,15 +402,21 @@ class Transfers:
             error = exc
         except OSError:
             error = VaultError("local_io", "Falha de entrada ou saída no arquivo local.")
+        except (RuntimeError, ValueError, KeyError, TypeError):
+            error = VaultError("worker_error", "O worker terminou antes de concluir a operação.")
         elapsed = time.monotonic() - started
-        with self._progress_lock:
-            self._live.pop(tid, None)
         cleanup = False
         with self.catalog.transaction() as db:
             command = self._select(db, tid)["command"]
             if error is not None:
                 state, delay = "failed", 0.0
-                if command:
+                unconfirmed = error.code == "interrupt_unconfirmed"
+                pending = row["direction"] == "up" and self._has_publication(db, row["node_id"])
+                if pending:
+                    state, delay = "retry", min(300, 2 ** min(row["attempts"], 8))
+                    unconfirmed = True
+                    error = VaultError("send_unconfirmed", "Confirmação remota pendente.")
+                elif command and not unconfirmed:
                     state = command
                 elif error.code == "flood_wait":
                     state, delay = "retry", error.retry_after or 60
@@ -318,11 +424,12 @@ class Transfers:
                 elif error.code == "network" and row["attempts"] < self.config.attempts:
                     state, delay = "retry", min(300, 2 ** min(row["attempts"], 9))
                 db.execute(
-                    "UPDATE transfer SET state=?,error=?,retry_at=?,command=NULL WHERE id=?",
+                    "UPDATE transfer SET state=?,error=?,retry_at=?,command=? WHERE id=?",
                     (
                         state,
-                        None if command else error.code,
+                        None if command and not unconfirmed else error.code,
                         time.time() + delay if delay else 0,
+                        command if unconfirmed else None,
                         tid,
                     ),
                 )
@@ -332,7 +439,43 @@ class Transfers:
             )
         if cleanup:
             self._clean_cancelled(row)
-        self._emit(tid)
+
+    def _reconcile_publications(self, row) -> None:
+        node_id, tid = row["node_id"], row["id"]
+        with self.catalog.transaction() as db:
+            captions = [
+                item[0][7:]
+                for item in db.execute(
+                    "SELECT key FROM meta WHERE value=? AND key LIKE 'flight:%'", (node_id,)
+                )
+            ]
+        for caption in captions:
+            doc = self.remote.find(caption, ignore_progress)
+            if doc is None:
+                continue
+            meta = parse_caption(caption)
+            with self.catalog.transaction() as db:
+                if "i" in meta:
+                    index = meta["i"]
+                    volume = db.execute(
+                        "SELECT size FROM volume WHERE node_id=? AND idx=?", (node_id, index)
+                    ).fetchone()
+                    ref = self.remote.check(doc, caption, volume["size"])
+                    db.execute(
+                        "UPDATE volume SET ref=? WHERE node_id=? AND idx=?",
+                        (encode(vars(ref)), node_id, index),
+                    )
+                    db.execute(
+                        "UPDATE transfer SET checkpoint=max(checkpoint,?),bytes_done=max(bytes_done,?) WHERE id=?",
+                        (index + 1, index * row["volume_size"] + volume["size"], tid),
+                    )
+                else:
+                    ref = self.remote.check(doc, caption, doc.size)
+                    db.execute(
+                        "UPDATE meta SET value=? WHERE key=?",
+                        (encode(vars(ref)), "send:" + caption),
+                    )
+                db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
 
     def _upload(self, row) -> None:
         tid, node_id, limit = row["id"], row["node_id"], row["volume_size"]
@@ -389,18 +532,11 @@ class Transfers:
                                 "INSERT INTO volume VALUES(?,?,?,?,NULL)",
                                 (node_id, index, size, sha),
                             )
-                    doc = (
-                        self.remote.call(self.remote.transport.find, caption) if previous else None
-                    )
+                    control = self._control(tid, base, size)
+                    doc = self.remote.find(caption, control) if previous else None
                     if doc is None:
-                        doc = self.remote.call(
-                            self.remote.transport.send,
-                            partial,
-                            caption,
-                            lambda done, _, base=base, size=size: self._sample(
-                                tid, base + min(size, max(0, done))
-                            ),
-                        )
+                        control.check()
+                        doc = self.remote.send(partial, caption, control)
                     ref = self.remote.check(doc, caption, size)
                     partial.unlink()
                 with self.catalog.transaction() as db:
@@ -408,6 +544,7 @@ class Transfers:
                         "UPDATE volume SET ref=? WHERE node_id=? AND idx=?",
                         (encode(vars(ref)), node_id, index),
                     )
+                    db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
                     db.execute(
                         "UPDATE transfer SET checkpoint=?,bytes_done=? WHERE id=?",
                         (index + 1, base + size, tid),
@@ -424,7 +561,9 @@ class Transfers:
         )
         manifest.update(parent=row["parent_id"], mime=row["mime"], created=row["created_at"])
         validate_manifest(manifest, self.config.chat_id)
-        self.remote.publish("manifest", node_id, manifest)
+        self.remote.publish(
+            "manifest", node_id, manifest, TransferControl(ignore_progress, lambda: self._stop(tid))
+        )
         with self.catalog.transaction() as db:
             self._finish(db, tid)
             db.execute(
@@ -488,9 +627,7 @@ class Transfers:
                     ref,
                     caption,
                     spool,
-                    lambda done, _, base=base, size=size: self._sample(
-                        tid, base + min(size, max(0, done))
-                    ),
+                    self._control(tid, base, size),
                 )
                 with spool.open("rb") as inp:
                     if not self._copy_verify(inp, out, volume, total, tid) or inp.read(1):

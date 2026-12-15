@@ -10,13 +10,19 @@ A interface recebe um `VaultService` e converte os tipos de `vaultgram.core.cont
 | Mutações | `mkdir(name, parent_id=None)` retorna o ID. `change([Change(id, action, value), ...])` aplica um lote atômico para `rename`, `move`, `trash`, `restore`, `favorite` e `open`. A lixeira preserva a posição original. Restaure a pasta ancestral antes de restaurar um descendente que tenha sido enviado separadamente à lixeira. |
 | Remoção do catálogo | `purge(id, confirm=True)` exige um objeto na lixeira, verifica transferências ativas na subárvore e publica um tombstone no próximo `sync()`. A remoção física de mensagens e a coleta de volumes órfãos continuam pendentes. |
 | Transferências | `enqueue_upload(path, parent_id=None, name=...)`, `enqueue_directory(path, parent_id=None)`, `enqueue_download(id, dest)`. Diretórios são enfileirados como uma árvore atômica, inclusive pastas vazias. O destino de download exige um diretório pai existente. |
-| Execução | `run_ready()` processa os itens elegíveis e tenta sincronizar o journal ao final. O chamador agenda a próxima chamada a partir de `progress()`. `pause(tid)`, `resume(tid)` e `cancel(tid)` registram comandos persistentes. Um comando durante uma solicitação ao transporte produz efeito após essa solicitação. |
+| Execução | `run_ready()` processa os itens elegíveis e tenta sincronizar o journal ao final. O chamador agenda a próxima chamada a partir de `progress()`. `pause(tid)`, `resume(tid)` e `cancel(tid)` registram comandos persistentes. As projeções `pausing` e `cancelling` representam uma solicitação ativa à TDLib. A fila preserva volumes confirmados e registra candidatos a órfãos de uploads cancelados na view `orphan_volume`. |
 | Progresso | `transfer(tid)`, `progress()` e `events()`. Progresso inclui bytes confirmados e amostras durante a transferência, velocidade atual e média em bytes por segundo e ETA estimado em segundos. O agregado cobre itens ativos. `events()` drena até 1.024 amostras e transições. Use `progress()` para atualizar a visão completa. |
 | Catálogo remoto | `sync()` publica o journal pendente e retorna o número de revisões publicadas. `snapshot()` sincroniza e publica o estado. `recover()` retorna a quantidade de revisões novas aplicadas. Cada sessão verifica a cadeia remota antes da primeira publicação. Em um banco novo destinado a um namespace existente, chame `recover()` antes de escrever. |
 
 Execute sessão, `run_ready()`, enfileiramento de diretórios, `sync()`, `snapshot()` e `recover()` fora da thread gráfica. A fila usa `queued`, `running`, `paused`, `retry`, `failed`, `done` e `cancelled`. `done` confirma o arquivo local ou o manifesto e o registro durável no SQLite. Para confirmar a publicação da organização, aguarde o retorno de `run_ready()` com sincronização ou chame `sync()`. Uma falha de sincronização preserva as revisões pendentes. O adaptador pode projetar mudanças do catálogo lendo os resultados das operações e atualizando seu modelo.
 
 Erros esperados são `VaultError(code, message, retry_after=None)`. Os códigos incluem `name_conflict`, `invalid_state`, `confirmation_required`, `busy`, `source_changed`, `destination_exists`, `remote_missing`, `remote_identity`, `integrity`, `catalog_conflict`, `not_found`, `auth_required`, `forbidden`, `network` e `flood_wait`. Após `FLOOD_WAIT`, o relógio remoto persistido também bloqueia tentativas iniciadas por `resume()`.
+
+## Extensões usadas pelo desktop
+
+- `TransferStatus` inclui o nome atual do nó e os contadores persistentes `volumes_done` e `total_volumes`. `QueueProgress.pending_changes` conta as revisões locais por publicar.
+- `file_facts(id)` fornece a quantidade de volumes no manifesto e indica se o banco atual registra um download concluído com verificação.
+- `requires_initial_recovery()` consulta a presença de um catálogo remoto em banco novo. A operação permite apresentar a confirmação de recuperação antes da primeira escrita. `run_ready(stop_requested=...)` permite parar de iniciar trabalhos ao fechar a janela.
 
 ## Garantias de armazenamento
 

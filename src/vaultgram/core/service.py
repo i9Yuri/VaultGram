@@ -1,7 +1,9 @@
 """Fachada para o adaptador de interface. Transferências não dependem de Qt."""
 
+import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
 
@@ -69,6 +71,18 @@ class VaultService:
     def get(self, node_id: str):
         return self._catalog.get(node_id)
 
+    def file_facts(self, node_id: str) -> tuple[int | None, bool]:
+        """Quantidade registrada no manifesto e evidência de download íntegro neste banco."""
+        with self._catalog.transaction() as db:
+            row = self._catalog.require(db, node_id)
+            if not row["manifest"]:
+                return None, False
+            verified = db.execute(
+                "SELECT 1 FROM transfer WHERE node_id=? AND direction='down' AND state='done' LIMIT 1",
+                (node_id,),
+            ).fetchone()
+            return len(json.loads(row["manifest"])["volumes"]), verified is not None
+
     def list(self, parent_id: str | None = None):
         return self._catalog.list(parent_id)
 
@@ -125,13 +139,13 @@ class VaultService:
     def cancel(self, tid: int) -> None:
         self._transfers.command(tid, "cancelled")
 
-    def run_ready(self) -> list[TransferStatus]:
+    def run_ready(self, stop_requested: Callable[[], bool] | None = None) -> list[TransferStatus]:
         with self._service_lock:
             with self._catalog.transaction() as db:
                 if self._remote.blocked_until(db) > time.time():
                     return []
             self._ensure_reconciled()
-            result = self._transfers.run_ready()
+            result = self._transfers.run_ready(stop_requested)
             with self._catalog.transaction() as db:
                 blocked = self._remote.blocked_until(db) > time.time()
             if not blocked:
@@ -141,6 +155,17 @@ class VaultService:
     def _ensure_reconciled(self) -> None:
         if not self._checked:
             self.recover()
+
+    def requires_initial_recovery(self) -> bool:
+        """Detecta dados remotos em um banco novo sem aplicar revisões."""
+        with self._service_lock:
+            with self._catalog.transaction() as db:
+                if db.execute("SELECT 1 FROM journal LIMIT 1").fetchone():
+                    return False
+            exists = self._remote.has_catalog()
+            if not exists:
+                self._checked = True
+            return exists
 
     def sync(self) -> int:
         with self._service_lock:

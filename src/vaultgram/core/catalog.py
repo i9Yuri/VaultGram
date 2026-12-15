@@ -71,6 +71,15 @@ MIGRATIONS = (
         PRIMARY KEY(node_id,idx)
     );
     """,
+    """
+    CREATE VIEW orphan_volume AS
+      SELECT t.id AS transfer_id, v.node_id, v.idx, v.size, v.sha256, v.ref,
+             (n.size + t.volume_size - 1) / t.volume_size AS total_volumes
+      FROM volume v
+      JOIN node n ON n.id=v.node_id
+      JOIN transfer t ON t.node_id=v.node_id
+      WHERE t.direction='up' AND t.state='cancelled';
+    """,
 )
 NODE_FIELDS = tuple(f.name for f in fields(Node))
 RECORD_FIELDS = (*NODE_FIELDS, "manifest")

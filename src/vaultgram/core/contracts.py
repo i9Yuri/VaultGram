@@ -17,6 +17,17 @@ class VaultError(Exception):
 
 
 @dataclass(frozen=True)
+class TransferControl:
+    report: Progress
+    check: Callable[[], None]
+    before_publish: Callable[[], None] = lambda: None
+    publication_failed: Callable[[], None] = lambda: None
+
+    def __call__(self, done: int, total: int) -> None:
+        self.report(done, total)
+
+
+@dataclass(frozen=True)
 class MessageRef:
     chat_id: int
     message_id: int
@@ -77,6 +88,9 @@ class TransferStatus:
     eta: float | None
     error: str | None
     next_retry_at: float
+    name: str = ""
+    volumes_done: int = 0
+    total_volumes: int = 0
 
 
 @dataclass(frozen=True)
@@ -88,6 +102,7 @@ class QueueProgress:
     average_speed: float
     eta: float | None
     blocked_until: float
+    pending_changes: int = 0
 
 
 class Transport(Protocol):

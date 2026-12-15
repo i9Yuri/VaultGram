@@ -21,9 +21,43 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 ## Núcleo v1 (2026-12-14)
 - Implementado o fluxo vertical em `src/vaultgram/core/`: catálogo SQLite migrável, operações em lote, lixeira, busca, fila persistente, SHA-256 por volume e por arquivo, remontagem atômica, journal remoto, snapshots e recuperação. O adaptador real em `src/vaultgram/transport/` reutiliza a sessão e o cliente TDLib existentes.
 - Validado com transporte simulado: upload/download multivolume, pausa, perda de resposta, interrupção de worker, recuperação sem o SQLite, divergência de journal, tombstones, integridade e concorrência. A suíte passou com 88 testes, incluindo os 59 da PoC. Ruff check e format aprovados. O teste avulso com origem esparsa de 2.000.000.017 bytes gerou volumes de 2.000.000.000 e 17 bytes, reconstruiu o catálogo em um banco novo e remontou com SHA-256 idêntico (43,70 s e pico de RSS de 27.432 KiB).
-- Integração nova: `.venv/bin/python -m vaultgram.transport.smoke --vaultgram-test`. A tentativa neste sandbox devolveu `profile_read_only` na checagem de escrita do perfil local, antes da abertura da sessão. O teste real do núcleo continua pendente.
+- Integração real do núcleo confirmada no terminal do usuário: `VaultGram Test OK | 9747 bytes | 3 revisões | SHA-256 idêntico`.
 - Limites atuais: exclusão física remota, recuperação de arquivos sem revisão publicada, compactação e automatização de snapshots e perfil de produção. A garantia de deduplicação após um envio ambíguo depende de ele aparecer no histórico remoto. Contrato em `docs/CORE_API.md`.
-- O commit foi bloqueado por `.git/index.lock` em filesystem somente leitura. As alterações estão no diretório de trabalho de VaultGram.
+- O núcleo persistente foi registrado no commit `c0ce022`.
+
+## Interface desktop PySide6 (2026-12-14)
+- Entrada `.venv/bin/python -m vaultgram` ou `./scripts/run.sh`. A integração ao menu do Plasma é opcional com `./scripts/install-desktop.sh`. Consulte `docs/DESKTOP.md`.
+- Navegador em lista e grade, pasta, busca, favoritos, recentes, lixeira e ações em lote. Central de transferências com velocidade, ETA, volumes confirmados e comandos persistentes. Painel de detalhes exibe a integridade conhecida e o SHA-256.
+- O controller usa filas separadas para operações SQLite e rede. A sessão continua restrita ao VaultGram Test. A interface usa o namespace remoto `desktop-v1` e guarda preferências e catálogo nas pastas XDG, preservando o perfil TDLib já existente. Catálogo remoto detectado em banco novo exige confirmação antes de alterações locais.
+- Validação com transporte simulado: 93 testes, incluindo os 88 anteriores, inspeção de lista e grade em 1366 × 768 e 1920 × 1080, abertura em Wayland, X11 e offscreen com escala 1,5. O instalador foi executado duas vezes no mesmo XDG temporário e o launcher foi validado pelo `desktop-file-validate`. A sessão real da interface precisará ser aberta no terminal do usuário porque o perfil TDLib é somente leitura neste sandbox.
+- Limites da interface: download recursivo de pastas e remoção definitiva ficam indisponíveis. Mudança de concorrência vale na próxima sessão e as chamadas TDLib continuam serializadas.
+- O commit da interface ficou pendente. O Git do monorepo está somente leitura no sandbox e recusou criar `.git/index.lock`.
+
+## Pausa e cancelamento
+- A interface desktop foi validada pelo usuário no Nobara/KDE com sessão real. No upload de 19,6 GiB, os controles gravavam o comando no SQLite, mas o worker só o lia depois de retornar do envio síncrono de um volume. O download tinha a mesma limitação.
+- O loop da TDLib agora consulta o comando durante a espera. Uploads usam `preliminaryUploadFile` e `cancelPreliminaryUploadFile`; downloads usam `cancelDownloadFile`. A confirmação final de `sendMessage` continua sendo aguardada quando a publicação já começou. Os checkpoints confirmados continuam válidos. A view SQLite `orphan_volume` registra referências ou candidatos de uploads cancelados, sem remover mensagens.
+- Os estados Pausando e Cancelando permanecem até que a interrupção seja confirmada. Se a TDLib não confirmar o comando, a tarefa mostra falha de interrupção e a intenção fica persistida para a reabertura da sessão. A suíte passou com 107 testes, incluindo os 93 anteriores. Ruff e o smoke offscreen passaram. A correção ainda precisa de validação real no VaultGram Test após reiniciar a instância atual.
+
+## Recuperação da fila persistente
+- A espera pelo ID final de uma publicação podia manter o worker e o lock da TDLib por até uma hora, inclusive após o reenvio de trabalho recuperado. Um volume com todos os bytes transmitidos ainda podia ter zero confirmações.
+- O SQLite registra o envio antes da publicação. Na reabertura, a fila reconcilia os trabalhos interrompidos por legenda no VaultGram Test e reaproveita IDs finais confirmados. Ausência no histórico mantém o envio em tentativa posterior e libera os outros trabalhos. A busca e as esperas pela confirmação são limitadas a 20 s por operação. Bancos anteriores preservam o catálogo, a sessão e os volumes confirmados.
+- Validação simulada com 110 testes aprovados, incluindo os 107 anteriores. Para validar a recuperação real, feche a instância em execução e reabra com `./scripts/run.sh`. Preserve o SQLite e a sessão existentes.
+
+## Ajustes visuais pontuais
+- O estado vazio calcula a altura do texto auxiliar na largura efetiva do layout. Os seletores usam a mesma paleta dos botões e seta vetorial. Os títulos de pasta quebram linha, e os breadcrumbs visíveis só abreviam quando o espaço real é insuficiente.
+- Validação de widgets em Wayland com os temas claro e escuro em 990 × 640, 1366 × 768 e 1920 × 1080. Nenhuma sessão do Telegram foi aberta.
+
+## Navegação pelo mouse
+- Os botões laterais Voltar e Avançar usam o histórico existente em qualquer área da janela principal. A navegação ocorre na soltura do botão e respeita menus, diálogos e os limites do histórico. Alt+Left e Alt+Right mantêm as mesmas ações.
+
+## Seleção por retângulo
+- A lista inicia o retângulo Qt apenas em espaço vazio, inclusive abaixo dos arquivos. A faixa seleciona linhas completas em tempo real e acompanha a rolagem pelas bordas. Ctrl alterna os itens dentro da faixa e Shift acrescenta itens à seleção inicial. Arrastes iniciados sobre uma linha continuam no fluxo nativo da lista.
+
+## Drag-and-drop interno
+- `FileModel` expõe `INTERNAL_MIME` (`application/x-vaultgram-nodes`) com `MoveAction` para arraste individual e múltiplo em lista e grade, preservando a seleção por retângulo e o upload externo do Dolphin (`CopyAction`).
+- `FileTable`, `FileGrid`, `BreadcrumbButton` e `DropTargetButton` (incluindo "Meu Drive" na barra lateral e no breadcrumb) destacam destinos válidos, exibem feedback contextual, cancelam destaque com `Esc` e bloqueiam movimentos para a própria pasta, arquivos ou destinos sem mudança.
+- A movimentação reutiliza `controller.change([Change(..., "move", ...)])` sem retransmissão de volumes; conflitos de nome e ciclos seguem protegidos pelo catálogo SQLite. Validado com transporte simulado em `tests/test_desktop_drag_drop.py` (118 testes aprovados, sem sessão real do Telegram).
+- Pós-validação manual: centralizado `EmptyState.note` com `AlignHCenter`, substituído o arraste de linha inteira por pixmap compacto em `startDrag` (`build_drag_pixmap`), e ampliado o `eventFilter` da navegação lateral para `windowHandle()` e `Key_Back`/`Key_Forward` (com diagnóstico opcional `VAULTGRAM_MOUSE_DEBUG=1`).
 
 ## Auditoria de segurança (2026-12-14)
 Detalhes e evidências em `docs/SECURITY.md`. Resumo: sessão real ativa (3 interações, depois 0); banco TDLib cifrado; conexão só ao Telegram; nenhum segredo no Git. Corrigido: permissões frouxas (agora 0700/0600 + umask 077), log do TDLib nível 0, descarte de updates de outros chats, remoção do PoC antigo que aceitava qualquer chat, `Policy` no transporte (escrita só no canal permitido; sem apagar/editar). Novo: `validate logout`. Contrato para o próximo agente: toda nova operação do TDLib exige entrada explícita em `policy.py` e teste.
@@ -61,7 +95,7 @@ Obter credenciais: entre em https://my.telegram.org com seu telefone, "API devel
 ## Segurança (revisado)
 - Segredos e dados ficam fora do repo (`~/.config/vaultgram` 0700, `~/.local/share/vaultgram` 0700, arquivos 0600). `.gitignore` cobre `.venv`, `credentials.json`, `*.key`, `results/`, `poc_work/`, `*.vol`, `*.part`, `.directory`.
 - Nenhum arquivo rastreado contém segredos; resultados gravam só contagens, tempos e IDs de mensagem do canal de teste (sem telefone, hash, código ou chave).
-- `AGENTS.md`: arquivo real que declara que `~/.agents/AGENTS.md` continua valendo; o global não foi tocado. `GEMINI.md` segue symlink para `../GEMINI.md` e `.agents/` é config local: ambos não rastreados, não commitados.
+- `AGENTS.md` é um arquivo local do projeto. Desde `c0ce022`, o Git rastreia `GEMINI.md` e cinco links em `.agents/rules/`. Todos resolvem nesta máquina e usam caminhos absolutos para fora do checkout. Em outra conta ou máquina, os destinos precisam existir nesses caminhos. Os links e seus destinos foram preservados.
 - Isolamento do Git (NÃO executado, aguarda sua autorização). Opção recomendada: `git subtree split --prefix=VaultGram -b vaultgram-only` no monorepo e depois `git clone --branch vaultgram-only ../ ~/Desktop/Yuri/Projects/VaultGram-repo`: preserva o histórico e não altera o pai. Alternativa: `git init` dentro de `VaultGram` + `git rm -r --cached VaultGram` no pai (altera o pai; evitar sem backup).
 
 ## Decisões
@@ -71,8 +105,8 @@ Obter credenciais: entre em https://my.telegram.org com seu telefone, "API devel
 - Repo git é o monorepo `../`; `AGENTS.md` local substituiu o symlink do global (o global segue valendo).
 
 ## Continuação
-1. Execute a integração pequena do núcleo com a sessão existente no canal VaultGram Test e registre a evidência real.
-2. Valide um arquivo acima de 2 GB e o uso de disco durante a retomada no TDLib.
+1. Abra a interface com a sessão existente do VaultGram Test e valide os diálogos do Plasma e o arrastar e soltar físico no Dolphin.
+2. Valide o uso de disco durante a retomada de um arquivo acima de 2 GB no TDLib.
 3. Defina o protocolo de exclusão física e a coleta de órfãos com autorização verificável antes de acrescentar qualquer permissão de remoção de mensagens.
 
 ## Regras críticas para IAs

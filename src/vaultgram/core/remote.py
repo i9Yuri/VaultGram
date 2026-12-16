@@ -135,7 +135,13 @@ class RemoteStore:
 
     def caption(self, kind: str, key: str, digest: str) -> str:
         return "VG1 " + encode(
-            {"v": 1, "t": kind, "ns": self.config.namespace, "u": key, "h": digest}
+            {
+                "v": self.config.protocol_version,
+                "t": kind,
+                "ns": self.config.namespace,
+                "u": key,
+                "h": digest,
+            }
         )
 
     def find(self, caption: str, progress: Progress) -> RemoteDocument | None:
@@ -283,14 +289,14 @@ class RemoteStore:
                 "snapshot", f"{seq}-{token}", {"v": 1, "seq": seq, "token": token, "nodes": nodes}
             )
 
-    def recover(self) -> int:
+    def recover(self, *, max_sequence: int | None = None) -> int:
         with self.lock:
             try:
-                return self._recover()
+                return self._recover(max_sequence)
             except (KeyError, ValueError, TypeError, OverflowError, RecursionError) as exc:
                 raise VaultError("integrity", "Registro de catálogo inválido.") from exc
 
-    def _recover(self) -> int:
+    def _recover(self, max_sequence: int | None) -> int:
         docs = self.call(lambda: list(self.transport.documents()))
         history = {"snapshot": {}, "ops": {}}
         for doc in docs:
@@ -306,6 +312,10 @@ class RemoteStore:
             seq = int(sequence)
             if seq < 0 or (seq and not UUID.fullmatch(token)) or (not seq and token):
                 raise VaultError("integrity", "Sequência do catálogo inválida.")
+            if max_sequence is not None and seq > max_sequence:
+                raise VaultError(
+                    "catalog_conflict", "O catálogo remoto avançou durante a exclusão."
+                )
             previous = history[kind].get(seq)
             if previous and cap != previous[1]:
                 raise VaultError("catalog_conflict", "Divergência no histórico remoto.")

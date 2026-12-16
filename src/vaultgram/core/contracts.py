@@ -1,10 +1,13 @@
 """Tipos públicos do núcleo, independentes do transporte e da interface."""
 
+import re
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
+STORAGE_PROTOCOL_VERSION = 1
 MAX_VOLUME = 2_000_000_000
 Progress = Callable[[int, int], None]
 
@@ -42,15 +45,51 @@ class RemoteDocument:
     size: int
 
 
+StorageEnvironment = Literal["simulation", "test", "production"]
+
+
+@dataclass(frozen=True)
+class StorageIdentity:
+    environment: StorageEnvironment
+    chat_id: int
+    namespace: str
+    protocol_version: int = STORAGE_PROTOCOL_VERSION
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.environment, str)
+            or self.environment not in {"simulation", "test", "production"}
+            or type(self.chat_id) is not int
+            or not self.chat_id
+            or abs(self.chat_id) >= 2**53
+            or (self.environment != "simulation" and self.chat_id >= 0)
+            or not isinstance(self.namespace, str)
+            or not re.fullmatch(r"[a-z0-9_-]{1,40}", self.namespace)
+        ):
+            raise VaultError("config", "Identidade de armazenamento inválida.")
+        if (
+            type(self.protocol_version) is not int
+            or self.protocol_version != STORAGE_PROTOCOL_VERSION
+        ):
+            raise VaultError("config", "Versão do protocolo de armazenamento não suportada.")
+
+
 @dataclass(frozen=True)
 class Config:
     chat_id: int
     namespace: str
-    environment: Literal["simulation", "test"] = "simulation"
+    environment: StorageEnvironment = "simulation"
     volume_size: int = MAX_VOLUME
     concurrency: int = 1
     attempts: int = 5
     queue_mode: Literal["smart", "fifo"] = "smart"
+    protocol_version: int = STORAGE_PROTOCOL_VERSION
+
+    @property
+    def identity(self) -> StorageIdentity:
+        return StorageIdentity(
+            self.environment, self.chat_id, self.namespace, self.protocol_version
+        )
 
 
 @dataclass(frozen=True)
@@ -124,3 +163,30 @@ class Transport(Protocol):
     def download(self, ref: MessageRef, caption: str, dest: Path, progress: Progress) -> None: ...
     def documents(self) -> Iterator[RemoteDocument]: ...
     def find(self, caption: str) -> RemoteDocument | None: ...
+
+
+@runtime_checkable
+class PurgeTransport(Transport, Protocol):
+    """Capacidade opcional de consulta e remoção de um documento exato."""
+
+    def get_document(self, chat_id: int, message_id: int) -> RemoteDocument | None:
+        """None confirma ausência no canal. Uma falha de consulta deve lançar erro."""
+        ...
+
+    def delete_document(self, expected: RemoteDocument) -> None:
+        """Remove somente se canal, ID e identidade ainda coincidirem com expected."""
+        ...
+
+
+@runtime_checkable
+class AuthorizedPurgeTransport(PurgeTransport, Protocol):
+    @property
+    def purge_enabled(self) -> bool: ...
+
+    def reconcile_document(
+        self, chat_id: int, message_id: int, *, acknowledged: bool = False
+    ) -> RemoteDocument | None: ...
+
+    def _authorize_purge_volume(
+        self, expected: RemoteDocument, on_acknowledged: Callable[[], None]
+    ) -> AbstractContextManager[None]: ...

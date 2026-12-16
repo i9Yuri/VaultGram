@@ -1,6 +1,7 @@
 """Model/View do navegador e da central de transferências."""
 
 import json
+from datetime import UTC, datetime
 from typing import ClassVar
 
 from PySide6.QtCore import (
@@ -12,7 +13,7 @@ from PySide6.QtCore import (
     QSortFilterProxyModel,
     Qt,
 )
-from PySide6.QtGui import QPalette
+from PySide6.QtGui import QFont, QPalette
 from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate, QStyleOptionProgressBar
 
 from .icons import icon
@@ -139,12 +140,41 @@ def decode_internal_drag(mime_data) -> tuple[dict, ...]:
     return tuple(result)
 
 
+EXPIRATION = Qt.ItemDataRole.UserRole + 3
+EXPIRATION_COLUMN = 5
+DAY_NS = 86_400 * 10**9
+
+
+def retention_display(entry, *, blocked=False, pending=False, enabled=True):
+    seconds, nanos = divmod(entry.expires_at_ns, 10**9)
+    stamp = datetime.fromtimestamp(seconds, UTC)
+    tooltip = f"Fim do prazo em {stamp:%d/%m/%Y %H:%M:%S}.{nanos:09d} UTC."
+    remaining = entry.remaining_ns
+    if pending:
+        text = "Exclusão pendente"
+        tooltip += " O lote ainda aguarda conclusão."
+    elif blocked:
+        text = "Impedido"
+        tooltip += " O plano de exclusão indica impedimentos. O prazo não garante a remoção."
+    elif remaining == 0:
+        text = "Prazo expirado"
+    elif remaining < DAY_NS:
+        text = "Hoje"
+    else:
+        days = (remaining + DAY_NS - 1) // DAY_NS
+        text = "Em 1 dia" if days == 1 else f"Em {days} dias"
+    if not enabled:
+        tooltip += " A exclusão automática está desabilitada nesta sessão."
+    return text, tooltip, 0 < remaining <= 3 * DAY_NS and not blocked and not pending
+
+
 class FileModel(QAbstractTableModel):
-    headers = ("Nome", "Tipo", "Tamanho", "Modificado em", "Estado")
+    headers = ("Nome", "Tipo", "Tamanho", "Modificado em", "Estado", "Expiração")
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.nodes = ()
+        self.retention = {}
 
     def replace(self, nodes) -> None:
         nodes = tuple(nodes)
@@ -153,6 +183,14 @@ class FileModel(QAbstractTableModel):
         self.beginResetModel()
         self.nodes = nodes
         self.endResetModel()
+
+    def set_retention(self, retention):
+        if self.retention != retention:
+            self.retention = retention
+            if self.nodes:
+                self.dataChanged.emit(
+                    self.index(0, 0), self.index(len(self.nodes) - 1, EXPIRATION_COLUMN)
+                )
 
     def node(self, index):
         return (
@@ -204,6 +242,21 @@ class FileModel(QAbstractTableModel):
         if (node := self.node(index)) is None:
             return None
         column = index.column()
+        expiry = self.retention.get(node.id)
+        if role == EXPIRATION:
+            return expiry
+        if column == EXPIRATION_COLUMN:
+            if expiry and role == DISPLAY:
+                return expiry[0]
+            if expiry and role == Qt.ItemDataRole.ToolTipRole:
+                return expiry[1]
+            if expiry and expiry[2] and role == Qt.ItemDataRole.FontRole:
+                font = QFont()
+                font.setBold(True)
+                return font
+            return None
+        if column == 0 and expiry and role == Qt.ItemDataRole.ToolTipRole:
+            return f"{node.name}\n{expiry[0]} · {expiry[1]}"
         state = "Na lixeira" if node.trashed_at else ("No catálogo" if node.kind == "file" else "—")
         if role == DISPLAY:
             return (

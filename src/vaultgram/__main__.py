@@ -7,30 +7,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from vaultgram.core.contracts import Config, VaultError
-from vaultgram.core.service import VaultService
+from vaultgram.core.contracts import VaultError
 
 DESKTOP_ID = "io.github.i9Yuri.VaultGram"
-
-
-@contextmanager
-def desktop_session(database: Path, concurrency: int, report):
-    from vaultgram.poc.tdlib_poc import DATA_DIR
-    from vaultgram.transport.tdlib import open_test_session
-
-    try:
-        with TemporaryDirectory(prefix=".desktop-preflight-", dir=DATA_DIR):
-            pass
-    except FileNotFoundError:
-        raise VaultError("auth_required", "O perfil local do Telegram ainda não existe.") from None
-    except OSError:
-        raise VaultError(
-            "profile_read_only", "O perfil local do Telegram está sem acesso de escrita."
-        ) from None
-    with open_test_session(report=report) as transport:
-        config = Config(transport.chat_id, "desktop-v1", "test", concurrency=concurrency)
-        with VaultService(database, transport, config) as service:
-            yield service
 
 
 def main() -> int:
@@ -92,8 +71,14 @@ def main() -> int:
     )
     settings = QSettings(str(config_dir / "desktop.ini"), QSettings.Format.IniFormat)
     database = data_dir / "desktop" / "vault-test.db"
+    from vaultgram.poc.tdlib_poc import CONFIG_DIR, DATA_DIR
+    from vaultgram.ui.storage import DesktopStorage
+
+    profile = settings.value("storage_profile", "test", type=str)
     controller = DesktopController(
-        lambda concurrency, report: desktop_session(database, concurrency, report)
+        None,
+        storage=DesktopStorage(CONFIG_DIR, DATA_DIR, database),
+        profile=profile if profile in {"test", "production"} else "test",
     )
     window = VaultWindow(controller, settings)
     window.show()

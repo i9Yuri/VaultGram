@@ -1,7 +1,7 @@
 """Política de transporte: nega por padrão e restringe a conta a um conjunto fechado de chats.
 
 Toda requisição ao TDLib passa por `Policy.check` antes de `td_send`. Operações de escrita
-só valem para chats na lista permitida; excluir/editar/encaminhar mensagens não existe.
+só valem para chats na lista permitida. Esta política base nega exclusão, edição e encaminhamento.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ AUTH = {
 }
 CHAT_BOUND = {"getChat", "getMessage", "getChatHistory", "searchChatMessages", "sendMessage"}
 FILE_OPS = {"downloadFile", "deleteFile"}  # deleteFile só apaga cópia local do cache do TDLib
+# Continuam negadas aqui. O perfil VaultGram Test tem autorização pontual independente.
+PURGE_REQUESTS = {"getMessages", "getMessageProperties", "deleteMessages"}
 OTHER = {"getRemoteFile", "getSupergroup"}
 CHAT_KEYS = ("chat_id", "from_chat_id")
 

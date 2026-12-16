@@ -24,7 +24,7 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 - Implementado o fluxo vertical em `src/vaultgram/core/`: catálogo SQLite migrável, operações em lote, lixeira, busca, fila persistente, SHA-256 por volume e por arquivo, remontagem atômica, journal remoto, snapshots e recuperação. O adaptador real em `src/vaultgram/transport/` reutiliza a sessão e o cliente TDLib existentes.
 - Validado com transporte simulado: upload/download multivolume, pausa, perda de resposta, interrupção de worker, recuperação sem o SQLite, divergência de journal, tombstones, integridade e concorrência. A suíte passou com 88 testes, incluindo os 59 da PoC. Ruff check e format aprovados. O teste avulso com origem esparsa de 2.000.000.017 bytes gerou volumes de 2.000.000.000 e 17 bytes, reconstruiu o catálogo em um banco novo e remontou com SHA-256 idêntico (43,70 s e pico de RSS de 27.432 KiB).
 - Integração real do núcleo confirmada no terminal do usuário: `VaultGram Test OK | 9747 bytes | 3 revisões | SHA-256 idêntico`.
-- Limites atuais: exclusão física remota, recuperação de arquivos sem revisão publicada, compactação e automatização de snapshots e perfil de produção. A garantia de deduplicação após um envio ambíguo depende de ele aparecer no histórico remoto. Contrato em `docs/CORE_API.md`.
+- Limites atuais: exclusão física remota, recuperação de arquivos sem revisão publicada, compactação e automatização de snapshots e perfil de produção ao fim daquela etapa. A garantia de deduplicação após um envio ambíguo depende de ele aparecer no histórico remoto. Contrato em `docs/CORE_API.md`.
 - O núcleo persistente foi registrado no commit `c0ce022`.
 
 ## Interface desktop PySide6 (2026-12-14)
@@ -32,7 +32,7 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 - Navegador em lista e grade, pasta, busca, favoritos, recentes, lixeira e ações em lote. Central de transferências com velocidade, ETA, volumes confirmados e comandos persistentes. Painel de detalhes exibe a integridade conhecida e o SHA-256.
 - O controller usa filas separadas para operações SQLite e rede. A sessão continua restrita ao VaultGram Test. A interface usa o namespace remoto `desktop-v1` e guarda preferências e catálogo nas pastas XDG, preservando o perfil TDLib já existente. Catálogo remoto detectado em banco novo exige confirmação antes de alterações locais.
 - Validação com transporte simulado: 93 testes, incluindo os 88 anteriores, inspeção de lista e grade em 1366 × 768 e 1920 × 1080, abertura em Wayland, X11 e offscreen com escala 1,5. O instalador foi executado duas vezes no mesmo XDG temporário e o launcher foi validado pelo `desktop-file-validate`. A sessão real da interface precisará ser aberta no terminal do usuário porque o perfil TDLib é somente leitura neste sandbox.
-- Limites da interface: download recursivo de pastas e remoção definitiva ficam indisponíveis. Mudança de concorrência vale na próxima sessão e as chamadas TDLib continuam serializadas.
+- Limites iniciais da interface: download recursivo de pastas e remoção definitiva estavam indisponíveis. Mudança de concorrência vale na próxima sessão e as chamadas TDLib continuam serializadas.
 - O commit da interface ficou pendente. O Git do monorepo está somente leitura no sandbox e recusou criar `.git/index.lock`.
 
 ## Timestamps originais (2026-12-15)
@@ -57,6 +57,44 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 - Faixa expressa e prioridade nativa na TDLib (19.2): `Td` (`poc/tdlib_poc.py`) multiplexa chamadas concorrentes sobre um único leitor `td_receive` com `watch_file`/`wait_file` por `file_id`, e `TdlibTransport` repassa `priority` (8 para envios/downloads grandes em segundo plano, 16 padrão, 24 faixa expressa, 28 prioridade manual) para `preliminaryUploadFile` e `downloadFile` sem cancelar transmissões parciais. No modo `"smart"`, `Transfers.run_ready` mantém 1 worker expresso sob demanda (`_fast_worker`) para itens pequenos (`<= min(volume_size, 64 MiB)` e `<= 0,5x` do restante em execução) enquanto os workers regulares processam arquivos grandes.
 - Fallback seguro: quando a faixa expressa não se aplica (ex.: arquivo multi-volume grande ou prioridade manual sobre outro grande), a preempção cooperativa entre volumes pausa com `pause_reason='auto'`, preserva `checkpoint`/`volume` e retoma sozinha (inclusive após reinício). Proteção anti-inanição após `MAX_DEFERRALS = 3` adiamentos; pausas manuais nunca retomam sozinhas.
 - Suíte: 178 testes (`tests/test_smart_queue.py`, 14 testes), `ruff check` e `ruff format --check` limpos.
+
+## Planejamento da exclusão definitiva (2026-12-16)
+- `VaultService.plan_purge(node_ids=None)` lê uma visão transacional do SQLite. Aceita arquivos e pastas na lixeira, inclusive descendentes de pastas descartadas. `None` seleciona toda a lixeira e `[]` seleciona nada. O plano imutável informa os IDs deduplicados, contagens de arquivos, pastas e volumes identificáveis, tamanho lógico em bytes, referências compartilhadas, candidatos e impedimentos.
+- A deduplicação remota usa canal e ID da mensagem. Cada candidato precisa de manifesto válido e de confirmação local de upload compatível com índice, UID, tamanho e SHA-256. Volumes usados fora da seleção são preservados, inclusive checkpoints sem manifesto. Transferências pendentes ou reexecutáveis, itens incompletos, publicações incertas e referências inválidas ou sem prova bloqueiam o plano. Um impedimento zera os candidatos de todo o lote. A recuperação por snapshot/journal pode trazer arquivos sem confirmação em `volume`. Esses arquivos ficam bloqueados até existir outra prova de propriedade.
+- O plano preserva as mensagens de manifesto, journal e snapshot. Leituras de `send:`, `flight:` e `journal.remote_message_id` protegem metadados e detectam incerteza. O planejamento não executa I/O remoto nem altera registros.
+- **Execução persistente em simulação (20.2).** A migração 7 guarda a intenção, o tombstone e checkpoints por mensagem. `start_purge` exige confirmação explícita, revalida e reserva um lote. `run_purge` reconcilia o journal, revalida novamente antes do tombstone e verifica a publicação pelo conteúdo e SHA-256. O lote exclui só candidatos confirmados, no canal autorizado. Cada remoção registra incerteza antes da chamada e exige consulta objetiva de ausência para concluir. `purge_status` e `purge_operations` expõem progresso e erros após reinício.
+- A reserva impede mutações, a fila normal e expressa e publicações concorrentes no mesmo banco. Metadados de recuperação e volumes compartilhados ficam preservados. Mantém-se o contrato de escritor único por namespace. A interface segue pendente.
+
+## Integração da exclusão com a TDLib (20.3a, 2026-12-16)
+- No perfil privado VaultGram Test, uma sessão com opt-in explícito pode consultar um ID final via `getMessages` e remover só o volume autorizado pelo executor. A política exige identidade exata, confirmação de permissão para todos e `deleteMessages` individual com `revoke=true`. O padrão mantém essa capacidade desabilitada.
+- A migração 8 grava o recibo positivo da TDLib por mensagem. Uma ausência isolada depois de tentativa incerta, inclusive após reinício, não confirma a remoção. A TDLib 1.8.72 pode reaplicar a exclusão otimista pelo binlog. Uma nova presença permite revalidar e tentar de novo. Stubs e transporte simulado cobrem a integração. A validação na conta real segue pendente.
+
+## Interface da exclusão definitiva (20.3b, 2026-12-16)
+- A Lixeira ganhou ações para seleção e esvaziamento, confirmação irreversível com as contagens do plano e mensagens de impedimento. O controller carrega pendências ao abrir, lê os checkpoints no worker local e reserva, executa e retoma no worker de sessão. Durante uma reserva, a interface bloqueia mutações e comandos da fila e informa o motivo, inclusive fora da Lixeira.
+- O desktop continua abrindo a TDLib com a exclusão desabilitada. A interface informa isso e não inicia reservas. O fluxo completo foi exercitado em offscreen com transporte simulado, incluindo retorno perdido e retomada após reabertura.
+
+## Identificação de volumes órfãos (20.4, 2026-12-16)
+- `VaultService.plan_orphans()` classifica evidência local em uso, recuperável, descartável ou incerta no canal e namespace do catálogo. Deduplica pelo ID da mensagem no canal e totaliza bytes por classe. Referências sem ID ou com tamanho divergente ficam fora dos totais.
+- Descarte exige cancelamento terminal e prefixo de checkpoints íntegro, sem vínculo com manifestos, histórico, retomada ou exclusão pendente. Uma publicação incerta ou evidência incompleta impede promover o volume a descartável. O plano entrega `PurgeVolume` como prova local para futura revalidação. A remoção física de órfãos segue pendente.
+
+## Retenção automática da lixeira (21.1, 2026-12-16)
+- A retenção vence após 30 dias completos a partir de `trashed_at` em Unix UTC. Descendentes herdam o prazo da pasta e conservam um prazo próprio posterior. Uma subárvore só entra inteira quando todos os seus itens estiverem vencidos. Ramos elegíveis continuam sendo analisados quando outro ramo estiver impedido.
+- O controller verifica na abertura e a cada hora pelo worker existente. A migração 9 marca lotes automáticos para retomar no reinício sem confundi-los com lotes manuais. O prazo é revalidado na reserva e antes do tombstone. A sessão TDLib padrão permanece desabilitada para exclusão e não cria reservas. A contagem regressiva visual e a limpeza de órfãos ficam fora desse fluxo.
+
+## Contagem regressiva da lixeira (21.2, 2026-12-16)
+- Lista, grade e detalhes exibem os prazos do núcleo, com tooltip UTC e estados de vencimento, impedimento e exclusão pendente. O controller lê o plano dos itens vencidos no worker local. O polling existente atualiza a apresentação. A interface indica quando a exclusão automática está desabilitada.
+
+## Configuração e isolamento de produção (22.1, 2026-12-16)
+- `StorageIdentity` centraliza ambiente, canal, namespace e versão do protocolo. O SQLite vincula catálogo, fila, checkpoints e lotes à identidade completa. A tupla legada com três campos é promovida à versão 1 quando coincide com o perfil solicitado.
+- `load_storage_profile` preserva `test_chat.json` e os caminhos de teste. Produção usa `production/storage.json` e diretórios próprios para credenciais, chave, sessão, cache e catálogo. A TDLib valida ID e privacidade do canal, independentemente do título. O desktop continua selecionando teste. Exclusão física em produção permanece desabilitada. A integração foi exercitada com stubs, sem criar o canal definitivo.
+
+## Provisionamento e recuperação de produção (22.2, 2026-12-16)
+- `ProductionSetup` registra a intenção em `production/setup.db`, vinculada à conta autenticada. A criação grava a marca de reconciliação antes do envio. Retomar uma resposta perdida exige indicar um canal com essa marca e nunca reenvia a criação.
+- O gateway TDLib só inspeciona IDs indicados, valida canal privado, proprietário, permissões e ausência de expiração nativa. O marcador remoto `storage` vincula a identidade v1. A descoberta apresenta as identidades válidas para seleção explícita. A recuperação usa o journal e snapshots existentes, prepara o banco separadamente e instala sem sobrescrever. O desktop segue no teste e a exclusão física real permanece bloqueada.
+
+## Armazenamento de produção no desktop (22.3, 2026-12-16)
+- Configurações mostra a identidade ativa e integra criação, descoberta por IDs, seleção, recuperação e retomada de `ProductionSetup`. O painel e o controller são reutilizáveis. O worker de sessão executa as operações remotas e o worker local acompanha as fases persistidas. Uma resposta perdida exige reconciliar a marca do canal antes de continuar.
+- O controller confirma que a fila e o catálogo permitem encerrar a sessão antes de trocar de perfil. A preferência só muda após validação da sessão de destino. Se ela falhar, o controller tenta reabrir o perfil anterior. Teste e produção preservam seus arquivos e credenciais separados. A exclusão real continua desabilitada. Fluxo validado por simulação.
 
 ## Pausa e cancelamento
 - A interface desktop foi validada pelo usuário no Nobara/KDE com sessão real. No upload de 19,6 GiB, os controles gravavam o comando no SQLite, mas o worker só o lia depois de retornar do envio síncrono de um volume. O download tinha a mesma limitação.

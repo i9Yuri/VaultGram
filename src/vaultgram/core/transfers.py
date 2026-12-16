@@ -178,7 +178,7 @@ class Transfers:
             self._queue_cond.notify_all()
 
     def enqueue_upload(self, path: Path, parent_id: str | None, name: str | None) -> int:
-        with self.catalog.names(), self.catalog.transaction() as db:
+        with self.catalog.names(), self.catalog.mutation() as db:
             tid = self._enqueue_upload(db, path, parent_id, name)
         self._wake_queue()
         return tid
@@ -205,7 +205,7 @@ class Transfers:
     def enqueue_directory(self, path: Path, parent_id: str | None) -> tuple[str, list[int]]:
         if path.is_symlink() or not path.is_dir():
             raise VaultError("invalid_source", "A origem precisa ser um diretório regular.")
-        with self.catalog.names(), self.catalog.transaction() as db:
+        with self.catalog.names(), self.catalog.mutation() as db:
             root = self.catalog.create(db, path.name, parent_id)
             folders = [root]
             transfers = []
@@ -230,7 +230,7 @@ class Transfers:
         if dest.exists() or dest.is_symlink():
             raise VaultError("destination_exists", "Destino já existe.")
         try:
-            with self.catalog.transaction() as db:
+            with self.catalog.mutation() as db:
                 node = self.catalog.require(db, node_id, visible=True)
                 if node["kind"] != "file":
                     raise VaultError("invalid_source", "Selecione um arquivo para baixar.")
@@ -268,7 +268,7 @@ class Transfers:
         if not root.is_dir():
             raise VaultError("invalid_destination", "O destino precisa ser um diretório.")
         try:
-            with self.catalog.transaction() as db:
+            with self.catalog.mutation() as db:
                 folders, files = self._plan_tree(db, node_ids)
                 planned = {*(path for path in folders), *(path for path, _ in files)}
                 if len(planned) != len(folders) + len(files):
@@ -490,7 +490,7 @@ class Transfers:
         return self._queue_mode
 
     def prioritize(self, tid: int) -> None:
-        with self.catalog.transaction() as db:
+        with self.catalog.mutation() as db:
             row = self._select(db, tid)
             state = row["state"]
             if row["error"] == "interrupt_unconfirmed" or row["command"] == "cancelled":
@@ -510,7 +510,7 @@ class Transfers:
 
     def command(self, tid: int, action: str) -> None:
         cleanup = None
-        with self.catalog.transaction() as db:
+        with self.catalog.mutation() as db:
             row = self._select(db, tid)
             state = row["state"]
             if row["error"] == "interrupt_unconfirmed":
@@ -550,7 +550,10 @@ class Transfers:
                     ),
                 )
                 if command == "cancelled" and not pending:
-                    cleanup = row
+                    if row["direction"] == "up":
+                        self._trash_cancelled_upload(db, row["node_id"])
+                    else:
+                        cleanup = row
             else:
                 raise VaultError("invalid_state", "Comando fora do estado permitido.")
         if cleanup is not None:
@@ -562,12 +565,16 @@ class Transfers:
         if row["direction"] == "down":
             self._partial(row).unlink(missing_ok=True)
         else:
-            # O histórico da transferência permanece acessível, mas o nome sai da árvore ativa.
             with self.catalog.transaction() as db:
-                db.execute(
-                    "UPDATE node SET trashed_at=? WHERE id=? AND state='uploading'",
-                    (time.time_ns(), row["node_id"]),
-                )
+                self._trash_cancelled_upload(db, row["node_id"])
+
+    @staticmethod
+    def _trash_cancelled_upload(db, node_id: str) -> None:
+        # O histórico permanece acessível e o nome sai da árvore ativa.
+        db.execute(
+            "UPDATE node SET trashed_at=? WHERE id=? AND state='uploading'",
+            (time.time_ns(), node_id),
+        )
 
     def _stop(self, tid: int) -> None:
         with self.catalog.transaction() as db:
@@ -1121,9 +1128,12 @@ class Transfers:
 
     def _partial(self, row) -> Path:
         dest = Path(row["path"])
-        return dest.with_name(
-            f".vaultgram-{self.config.namespace}-{row['node_id']}-{row['id']}.part"
-        )
+        namespace = self.config.namespace
+        if self.config.environment == "production":
+            namespace = (
+                f"production-v{self.config.protocol_version}-{self.config.chat_id}-{namespace}"
+            )
+        return dest.with_name(f".vaultgram-{namespace}-{row['node_id']}-{row['id']}.part")
 
     def _download(self, row) -> None:
         tid = row["id"]

@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 
 from .controller import local_drop_paths
 from .icons import icon
-from .models import decode_internal_drag, file_icon
+from .models import EXPIRATION, decode_internal_drag, file_icon
 
 
 def can_move_items(items: tuple[dict, ...], target_folder_id: str | None) -> bool:
@@ -443,7 +443,7 @@ class FileTable(_ItemViewDropMixin, DropView, QTableView):
 
 class GridItemDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
-        return QSize(138, 87)
+        return QSize(158, 116) if index.data(EXPIRATION) else QSize(138, 87)
 
     def paint(self, painter, option, index):
         self.initStyleOption(option, index)
@@ -482,6 +482,12 @@ class GridItemDelegate(QStyledItemDelegate):
             )
             text_rect.translate(0, text_rect.height())
             painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, tail)
+        if expiry := index.data(EXPIRATION):
+            font = painter.font()
+            font.setBold(expiry[2])
+            painter.setFont(font)
+            expiry_rect = QRect(rect.x() + 5, rect.y() + 91, rect.width() - 10, 22)
+            painter.drawText(expiry_rect, Qt.AlignmentFlag.AlignCenter, expiry[0])
         if option.state & QStyle.StateFlag.State_HasFocus:
             painter.setPen(option.palette.color(QPalette.ColorRole.Link))
             painter.drawRoundedRect(rect.adjusted(1, 1, -2, -2), 6, 6)

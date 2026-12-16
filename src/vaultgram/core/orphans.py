@@ -1,0 +1,367 @@
+"""Inventário local de volumes, sem consulta ou mutação remota."""
+
+import json
+import sqlite3
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Literal
+
+from vaultgram.poc.events import build_caption, parse_caption
+
+from .contracts import MAX_VOLUME, Config, MessageRef, VaultError
+from .purge import (
+    PurgeBlocker,
+    PurgeVolume,
+    _node_manifest,
+    _publication_protection,
+    _require_storage_identity,
+    _stored_ref,
+)
+from .remote import HEX, UUID
+from .transfers import ACTIVE
+
+Category = Literal["used", "recoverable", "discardable", "uncertain"]
+
+
+@dataclass(frozen=True)
+class OrphanVolume:
+    message_id: int | None
+    ref: MessageRef | None
+    size: int | None
+    node_ids: tuple[str, ...]
+    reason: str
+    proof: PurgeVolume | None = None
+    index: int | None = None
+
+
+@dataclass(frozen=True)
+class OrphanGroup:
+    volumes: tuple[OrphanVolume, ...] = ()
+
+    @property
+    def logical_size(self) -> int:
+        return sum((item.size or 0) for item in self.volumes if item.message_id is not None)
+
+
+@dataclass(frozen=True)
+class OrphanPlan:
+    chat_id: int
+    namespace: str
+    used: OrphanGroup
+    recoverable: OrphanGroup
+    discardable: OrphanGroup
+    uncertain: OrphanGroup
+    issues: tuple[PurgeBlocker, ...]
+
+
+@dataclass
+class _Evidence:
+    identities: set[tuple[MessageRef, int, str]] = field(default_factory=set)
+    owners: set[str] = field(default_factory=set)
+    checkpoints: list[tuple[str, int]] = field(default_factory=list)
+    claims: set[str] = field(default_factory=set)
+
+    def add(self, ref: MessageRef, size: int, digest: str, owner: str, source: str) -> None:
+        self.identities.add((ref, size, digest))
+        self.owners.add(owner)
+        self.claims.add(source)
+
+
+def _manifest_claims(record, source, chat_id, inventory, issues):
+    owner = record["id"]
+    try:
+        if record["manifest"] is None and record["state"] == "uploading":
+            return
+        raw = _node_manifest(record, chat_id)
+    except (KeyError, TypeError, ValueError, VaultError, RecursionError):
+        issues.add(PurgeBlocker("invalid_manifest", owner))
+        return
+    for volume in raw["volumes"]:
+        ref = MessageRef(chat_id, volume["msg"], volume["uid"])
+        inventory[ref.message_id].add(ref, volume["size"], volume["sha256"], owner, source)
+
+
+def _journal_claims(db, chat_id, inventory, issues):
+    sequence, token = 0, ""
+    for row in db.execute("SELECT * FROM journal ORDER BY seq"):
+        if row["op"] == "snapshot":
+            issues.add(PurgeBlocker("snapshot_history_incomplete"))
+            sequence, token = row["seq"], row["token"]
+            continue
+        if (
+            row["seq"] != sequence + 1
+            or row["prev"] != token
+            or not isinstance(row["token"], str)
+            or not UUID.fullmatch(row["token"])
+        ):
+            issues.add(PurgeBlocker("invalid_journal_history"))
+        sequence, token = row["seq"], row["token"]
+        try:
+            payload = json.loads(row["payload"])
+            records, deleted = payload["nodes"], payload["deleted"]
+            if (
+                not isinstance(records, list)
+                or not isinstance(deleted, list)
+                or any(not isinstance(item, str) or not UUID.fullmatch(item) for item in deleted)
+            ):
+                raise ValueError
+            for node in records:
+                if (
+                    not isinstance(node["id"], str)
+                    or not UUID.fullmatch(node["id"])
+                    or node["kind"] not in {"file", "folder"}
+                    or node["state"] != "ready"
+                ):
+                    raise ValueError
+                if node["kind"] == "file":
+                    _manifest_claims(node, "journal", chat_id, inventory, issues)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            issues.add(PurgeBlocker("invalid_journal_history"))
+
+
+def _purge_claims(db, config, inventory, issues):
+    for job in db.execute("SELECT id,plan FROM purge_job WHERE state!='rejected'"):
+        try:
+            plan = json.loads(job["plan"])
+            if (plan["chat_id"], plan["namespace"]) != (config.chat_id, config.namespace):
+                raise ValueError
+            states = dict(
+                db.execute(
+                    "SELECT message_id,state FROM purge_volume WHERE job_id=?", (job["id"],)
+                ).fetchall()
+            )
+            if not isinstance(plan["candidates"], list) or not isinstance(plan["node_ids"], list):
+                raise TypeError
+            owners = set(plan["node_ids"])
+            if any(not UUID.fullmatch(owner) for owner in owners):
+                raise ValueError
+            claims = {}
+            for item in plan["candidates"]:
+                ref = _stored_ref(json.dumps(item["ref"]), config.chat_id)
+                cap = parse_caption(item["caption"]) or {}
+                owner, index, count, digest = cap["u"], cap["i"], cap["n"], cap["h"]
+                size = item["size"]
+                if (
+                    not UUID.fullmatch(owner)
+                    or owner not in owners
+                    or type(index) is not int
+                    or type(count) is not int
+                    or not 0 <= index < count
+                    or not HEX.fullmatch(digest)
+                    or digest != item["sha256"]
+                    or item["caption"] != build_caption(owner, index, count, digest)
+                    or type(size) is not int
+                    or not 0 < size <= MAX_VOLUME
+                    or ref.message_id in claims
+                ):
+                    raise ValueError
+                source = "confirmed_absence" if states[ref.message_id] == "done" else "purge"
+                claims[ref.message_id] = (ref, size, digest, owner, source)
+            if claims.keys() != states.keys():
+                raise ValueError
+            for message_id, claim in claims.items():
+                inventory[message_id].add(*claim)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            issues.add(PurgeBlocker("invalid_purge_checkpoint"))
+
+
+def _publications(db, config, nodes, issues):
+    protected, uncertain = _publication_protection(db, config, nodes, issues)
+    published = set()
+    for (key,) in db.execute("SELECT key FROM meta WHERE key GLOB 'send:*' AND value!=''"):
+        try:
+            cap = parse_caption(key[5:]) or {}
+            if (
+                cap.get("ns") != config.namespace
+                or cap.get("t") not in ("manifest", "ops", "snapshot", "storage")
+                or not HEX.fullmatch(cap["h"])
+            ):
+                raise ValueError
+            if cap["t"] == "manifest":
+                if not UUID.fullmatch(cap["u"]):
+                    raise ValueError
+                published.add(cap["u"])
+        except (KeyError, TypeError, ValueError, RecursionError):
+            issues.add(PurgeBlocker("invalid_publication_reference"))
+    return protected, uncertain, published
+
+
+def _checkpoint_proof(node, transfers, slots, observed):
+    # O cancelamento terminal é gravado junto da ida à lixeira. O checkpoint confirma o prefixo.
+    if len(transfers) != 1 or node is None or not UUID.fullmatch(node["id"]):
+        return None
+    transfer = transfers[0]
+    size, limit, checkpoint = node["size"], transfer["volume_size"], transfer["checkpoint"]
+    if not (
+        node["kind"] == "file"
+        and node["state"] == "uploading"
+        and node["manifest"] is None
+        and node["trashed_at"] is not None
+        and transfer["direction"] == "up"
+        and transfer["state"] == "cancelled"
+        and transfer["command"] is None
+        and transfer["error"] is None
+        and type(size) is int
+        and size > 0
+        and type(limit) is int
+        and 0 < limit <= MAX_VOLUME
+        and type(checkpoint) is int
+        and checkpoint > 0
+    ):
+        return None
+    count = (size + limit - 1) // limit
+    if checkpoint > count or transfer["bytes_done"] != min(size, checkpoint * limit):
+        return None
+    if (
+        slots != checkpoint
+        or len(observed) != checkpoint
+        or max(observed) != checkpoint - 1
+        or any(actual != min(limit, size - index * limit) for index, actual in observed.items())
+    ):
+        return None
+    return count
+
+
+def _classification(evidence, mid, cancelled, retryable, protected, uncertain, published):
+    identities = evidence.identities
+    refs = {ref for ref, _, _ in identities}
+    sizes = {size for _, size, _ in identities}
+    ref = next(iter(refs)) if len(refs) == 1 else None
+    size = next(iter(sizes)) if len(sizes) == 1 else None
+    owners = tuple(sorted(evidence.owners))
+    claims = evidence.claims
+
+    def item(category, reason, proof=None):
+        return category, OrphanVolume(mid, ref, size, owners, reason, proof)
+
+    if len(identities) != 1:
+        return item("uncertain", "reference_conflict")
+    if mid in protected:
+        return item("uncertain", "recovery_metadata")
+    if "confirmed_absence" in claims:
+        if claims & {"catalog", "checkpoint", "purge"}:
+            return item("uncertain", "confirmed_absence_conflict")
+        return None
+    if "catalog" in claims:
+        return item("used", "catalog_manifest")
+    if claims & {"journal", "purge"} or evidence.owners & published:
+        return item("recoverable", "recovery_reference")
+    if evidence.owners & uncertain:
+        return item("uncertain", "publication_uncertain")
+    if evidence.owners & retryable:
+        return item("recoverable", "retryable_transfer")
+    if len(evidence.checkpoints) == 1:
+        owner, index = evidence.checkpoints[0]
+        if (count := cancelled.get(owner)) is not None:
+            actual_ref, recorded_size, digest = next(iter(identities))
+            proof = PurgeVolume(
+                actual_ref, build_caption(owner, index, count, digest), recorded_size, digest
+            )
+            return item("discardable", "confirmed_cancel", proof)
+    return item("uncertain", "ownership_or_state_unknown")
+
+
+def plan_orphans(db: sqlite3.Connection, config: Config) -> OrphanPlan:
+    """Classifica evidência de um snapshot SQLite do armazenamento autorizado."""
+    _require_storage_identity(db, config)
+    issues: set[PurgeBlocker] = set()
+    inventory = defaultdict(_Evidence)
+    nodes = {row["id"]: row for row in db.execute("SELECT * FROM node")}
+    for node in nodes.values():
+        if node["kind"] == "file":
+            _manifest_claims(node, "catalog", config.chat_id, inventory, issues)
+    _journal_claims(db, config.chat_id, inventory, issues)
+    _purge_claims(db, config, inventory, issues)
+    protected, uncertain, published = _publications(db, config, nodes, issues)
+
+    transfers = defaultdict(list)
+    for row in db.execute("SELECT * FROM transfer ORDER BY id"):
+        transfers[row["node_id"]].append(row)
+    slot_counts = defaultdict(int)
+    observed = defaultdict(dict)
+    unlocated = {}
+    for row in db.execute("SELECT * FROM volume ORDER BY node_id,idx"):
+        owner, index, size, digest = row["node_id"], row["idx"], row["size"], row["sha256"]
+        slot_counts[owner] += 1
+        if row["ref"] is None:
+            unlocated[owner, index] = "unconfirmed_volume"
+            continue
+        try:
+            ref = _stored_ref(row["ref"], config.chat_id)
+            if (
+                type(index) is not int
+                or index < 0
+                or type(size) is not int
+                or not 0 < size <= MAX_VOLUME
+            ):
+                raise ValueError
+            if not HEX.fullmatch(digest):
+                raise ValueError
+        except (TypeError, ValueError, RecursionError):
+            issues.add(PurgeBlocker("invalid_checkpoint_reference", owner))
+            unlocated[owner, index] = "invalid_checkpoint_reference"
+            continue
+        observed[owner][index] = size
+        evidence = inventory[ref.message_id]
+        evidence.add(ref, size, digest, owner, "checkpoint")
+        evidence.checkpoints.append((owner, index))
+
+    for (key,) in db.execute("SELECT key FROM meta WHERE key GLOB 'flight:*' ORDER BY key"):
+        try:
+            cap = parse_caption(key[7:]) or {}
+        except RecursionError:
+            continue
+        owner, index = cap.get("u"), cap.get("i")
+        if (
+            isinstance(owner, str)
+            and owner in uncertain
+            and type(index) is int
+            and index >= 0
+            and index not in observed[owner]
+        ):
+            unlocated[owner, index] = "publication_uncertain"
+
+    retryable = {
+        owner
+        for owner, jobs in transfers.items()
+        if any(job["state"] in (*ACTIVE, "failed") for job in jobs)
+    }
+    cancelled = {}
+    if not issues:
+        for owner, slots in slot_counts.items():
+            count = _checkpoint_proof(nodes.get(owner), transfers[owner], slots, observed[owner])
+            if count is not None:
+                cancelled[owner] = count
+
+    groups: dict[Category, list[OrphanVolume]] = defaultdict(list)
+    for mid, evidence in sorted(inventory.items()):
+        result = _classification(
+            evidence, mid, cancelled, retryable, protected, uncertain, published
+        )
+        if result is not None:
+            category, volume = result
+            groups[category].append(volume)
+    groups["uncertain"].extend(
+        OrphanVolume(
+            None,
+            None,
+            None,
+            (owner,),
+            reason,
+            index=index if type(index) is int and index >= 0 else None,
+        )
+        for (owner, index), reason in unlocated.items()
+    )
+    return OrphanPlan(
+        config.chat_id,
+        config.namespace,
+        OrphanGroup(tuple(groups["used"])),
+        OrphanGroup(tuple(groups["recoverable"])),
+        OrphanGroup(tuple(groups["discardable"])),
+        OrphanGroup(tuple(groups["uncertain"])),
+        tuple(
+            sorted(
+                issues, key=lambda issue: (issue.code, issue.node_id or "", issue.message_id or 0)
+            )
+        ),
+    )

@@ -25,10 +25,10 @@ DATA_DIR = Path.home() / ".local" / "share" / "vaultgram"
 TIMEOUT = 120.0
 
 
-def load_credentials() -> tuple[int, str]:
-    if os.environ.get("VAULTGRAM_API_ID") and os.environ.get("VAULTGRAM_API_HASH"):
+def load_credentials(config_dir: Path | None = None, *, allow_env: bool = True) -> tuple[int, str]:
+    if allow_env and os.environ.get("VAULTGRAM_API_ID") and os.environ.get("VAULTGRAM_API_HASH"):
         return int(os.environ["VAULTGRAM_API_ID"]), os.environ["VAULTGRAM_API_HASH"]
-    path = CONFIG_DIR / "credentials.json"
+    path = (CONFIG_DIR if config_dir is None else config_dir) / "credentials.json"
     if path.exists():
         data = json.loads(path.read_text())
         return int(data["api_id"]), data["api_hash"]
@@ -38,11 +38,12 @@ def load_credentials() -> tuple[int, str]:
     )
 
 
-def db_key() -> str:
+def db_key(config_dir: Path | None = None) -> str:
     """Chave aleatória do banco local do TDLib, guardada fora do repositório (0600)."""
-    path = CONFIG_DIR / "tdlib.key"
+    directory = CONFIG_DIR if config_dir is None else config_dir
+    path = directory / "tdlib.key"
     if not path.exists():
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         path.write_text(base64.b64encode(secrets.token_bytes(32)).decode())
         path.chmod(0o600)
     return path.read_text().strip()
@@ -336,11 +337,14 @@ def authenticate(
     *,
     prompt=None,
     report=None,
+    config_dir: Path | None = None,
+    data_dir: Path | None = None,
 ) -> int:
     """Autentica e devolve quantas interações (telefone/código/senha) foram necessárias.
 
     Só imprime nomes de estados e códigos de erro do TDLib, nunca dados digitados.
     """
+    directory = DATA_DIR if data_dir is None else data_dir
     prompts = 0
     auth_extras: set[str] = set()
     last = "nenhum"
@@ -361,9 +365,9 @@ def authenticate(
                 {
                     "@type": "setTdlibParameters",
                     "use_test_dc": False,
-                    "database_directory": str(DATA_DIR / "tdlib_db"),
-                    "files_directory": str(DATA_DIR / "tdlib_files"),
-                    "database_encryption_key": db_key(),
+                    "database_directory": str(directory / "tdlib_db"),
+                    "files_directory": str(directory / "tdlib_files"),
+                    "database_encryption_key": db_key(config_dir),
                     "use_file_database": True,
                     "use_chat_info_database": True,
                     "use_message_database": True,

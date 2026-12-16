@@ -1,23 +1,27 @@
-"""Adaptador do cliente TDLib validado na PoC, restrito ao perfil VaultGram Test."""
+"""Adaptador TDLib restrito a um canal privado autorizado por sessão."""
 
-import json
 import re
 import shutil
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from threading import RLock, local
 from time import monotonic
 
+from vaultgram.core.catalog import Catalog
 from vaultgram.core.contracts import (
     MessageRef,
     Progress,
     RemoteDocument,
+    StorageIdentity,
     TransferControl,
     VaultError,
 )
-from vaultgram.poc.events import document_ref, parse_caption, send_outcome
-from vaultgram.poc.policy import Forbidden, Policy
+from vaultgram.core.remote import HEX, UUID
+from vaultgram.core.storage import TDLIB_CHANNEL_ID_BASE, StorageProfile, load_storage_profile
+from vaultgram.poc.events import build_caption, document_ref, parse_caption, send_outcome
+from vaultgram.poc.policy import PURGE_REQUESTS, Forbidden, Policy
+from vaultgram.poc.tdjson_ctypes import CtypesTdjson
 from vaultgram.poc.tdlib_poc import (
     CONFIG_DIR,
     DATA_DIR,
@@ -29,19 +33,102 @@ from vaultgram.poc.tdlib_poc import (
 )
 from vaultgram.poc.volumes import CHUNK
 
-TEST_CHAT = CONFIG_DIR / "test_chat.json"
 TIMEOUT = 3600
 PUBLICATION_TIMEOUT = 20
+PURGE_TIMEOUT = 20
+# MessageId::SERVER_ID_SHIFT e DialogId::ZERO_CHANNEL_ID na TDLib 1.8.72.
+SERVER_ID_UNIT = 1 << 20
 
 
-class VaultTestPolicy(Policy):
+def _server_message_id(value) -> bool:
+    return type(value) is int and 0 < value < (1 << 51) and value % SERVER_ID_UNIT == 0
+
+
+class VaultChannelPolicy(Policy):
+    _test_purge = False
+
     def __init__(self, chat_id: int):
         super().__init__(allowed_chats={chat_id})
+        self.allowed_chats = frozenset({chat_id})
         self._lock = RLock()
         self.group_id: int | None = None
         self.preliminary_paths: set[str] = set()
         self.preliminary_ids: set[int] = set()
         self.download_ids: set[int] = set()
+        self._purge_chat = chat_id
+        self._purge_enabled = False
+        self._purge_scope = local()
+        self._delete_acknowledged: dict[int, bool] = {}
+
+    def allow_chat(self, chat_id: int) -> None:
+        raise Forbidden("O canal do perfil é fixo durante a sessão.")
+
+    @property
+    def purge_enabled(self) -> bool:
+        with self._lock:
+            return (
+                self._test_purge
+                and self._purge_enabled
+                and type(self._purge_chat) is int
+                and self.allowed_chats == {self._purge_chat}
+                and type(self.group_id) is int
+                and self.group_id > 0
+                and self._purge_chat == TDLIB_CHANNEL_ID_BASE - self.group_id
+            )
+
+    def _enable_purge(self) -> None:
+        with self._lock:
+            self._purge_enabled = True
+            if not self.purge_enabled:
+                self._purge_enabled = False
+                raise Forbidden("Exclusão exige um canal de teste validado.")
+
+    @contextmanager
+    def _permit_purge_request(self, request: dict):
+        self._purge_scope.request = request
+        try:
+            yield
+        finally:
+            self._purge_scope.request = None
+
+    def _check_purge(self, req: dict) -> None:
+        if (
+            not self.purge_enabled
+            or type(req.get("chat_id")) is not int
+            or req.get("chat_id") != self._purge_chat
+            or req != getattr(self._purge_scope, "request", None)
+        ):
+            raise Forbidden("Requisição de exclusão fora da autorização ativa.")
+        kind = req["@type"]
+        if kind == "getMessageProperties":
+            valid = set(req) == {"@type", "chat_id", "message_id"} and _server_message_id(
+                req["message_id"]
+            )
+        else:
+            ids = req.get("message_ids")
+            valid = isinstance(ids, list) and len(ids) == 1 and _server_message_id(ids[0])
+            fields = {"@type", "chat_id", "message_ids"}
+            if kind == "deleteMessages":
+                fields.add("revoke")
+                volume = getattr(self._purge_scope, "volume", None)
+                valid = (
+                    valid
+                    and req.get("revoke") is True
+                    and volume is not None
+                    and volume.ref.chat_id == self._purge_chat
+                    and volume.ref.message_id == ids[0]
+                )
+            valid = valid and set(req) == fields
+        if not valid:
+            raise Forbidden("Requisição de exclusão tem referência ou formato inválido.")
+        self._purge_scope.request = False  # consumida, com resposta ainda em trânsito
+        if kind == "deleteMessages":
+            # A partir do envio, a TDLib pode ocultar a mensagem antes da resposta do servidor.
+            self._delete_acknowledged[ids[0]] = False
+
+    def harvest(self, response) -> None:
+        if getattr(self._purge_scope, "request", None) is None:
+            super().harvest(response)
 
     @property
     def preliminary_path(self) -> str | None:
@@ -82,6 +169,8 @@ class VaultTestPolicy(Policy):
     def check(self, req: dict) -> None:
         kind = req["@type"]
         with self._lock:
+            if kind in PURGE_REQUESTS:
+                return self._check_purge(req)
             if (
                 kind == "preliminaryUploadFile"
                 and set(req) == {"@type", "file", "file_type", "priority"}
@@ -119,7 +208,7 @@ class VaultTestPolicy(Policy):
                     )
                 )
             ):
-                raise Forbidden("Operação fora do perfil VaultGram Test.")
+                raise Forbidden("Operação fora do canal de armazenamento autorizado.")
             if kind == "sendMessage":
                 file = req["input_message_content"].get("document", {}).get("document", {})
                 if (
@@ -128,6 +217,10 @@ class VaultTestPolicy(Policy):
                 ):
                     raise Forbidden("Arquivo preliminar não pertence à operação ativa.")
             super().check(req)
+
+
+class VaultTestPolicy(VaultChannelPolicy):
+    _test_purge = True
 
 
 def translate_error(code: int, message: str, *, lookup: bool = False) -> VaultError:
@@ -154,11 +247,22 @@ def translate_error(code: int, message: str, *, lookup: bool = False) -> VaultEr
 class TdlibTransport:
     environment = "test"
 
-    def __init__(self, td: Td, chat_id: int):
-        if not isinstance(td.policy, VaultTestPolicy) or td.policy.allowed_chats != {chat_id}:
-            raise VaultError("forbidden", "O transporte exige a política do canal de teste.")
+    def __init__(self, td: Td, chat_id: int, *, identity: StorageIdentity | None = None):
+        if (
+            not isinstance(td.policy, VaultChannelPolicy)
+            or td.policy.allowed_chats != {chat_id}
+            or (identity is not None and identity.chat_id != chat_id)
+            or (
+                identity is not None
+                and identity.environment == "production"
+                and td.policy._test_purge
+            )
+        ):
+            raise VaultError("forbidden", "O transporte exige a política do canal autorizado.")
         self._td = td
         self.chat_id = chat_id
+        self.storage_identity = identity
+        self.environment = identity.environment if identity is not None else "test"
         self._lock = RLock()
         self._ops_lock = RLock()
         self._active_ops = 0
@@ -199,7 +303,7 @@ class TdlibTransport:
                 self._lock.release()
 
     @staticmethod
-    def _doc(msg: dict) -> RemoteDocument | None:
+    def _doc(msg: dict, *, include_unsupported: bool = False) -> RemoteDocument | None:
         ref = document_ref(msg)
         if (
             not ref
@@ -210,7 +314,7 @@ class TdlibTransport:
         ):
             return None
         caption = msg["content"].get("caption", {}).get("text", "")
-        if not parse_caption(caption):
+        if not (caption.startswith("VG") if include_unsupported else parse_caption(caption)):
             return None
         return RemoteDocument(
             MessageRef(ref["chat_id"], ref["message_id"], ref["unique_id"]), caption, ref["size"]
@@ -224,6 +328,178 @@ class TdlibTransport:
             **({"check": control.check} if control else {}),
             **({"timeout": timeout} if timeout is not None else {}),
         )
+
+    @property
+    def purge_enabled(self) -> bool:
+        return self._td.policy.purge_enabled
+
+    def _check_purge_ref(self, chat_id: int, message_id: int) -> None:
+        if not self.purge_enabled:
+            raise VaultError(
+                "purge_unsupported", "A exclusão TDLib está desabilitada nesta sessão."
+            )
+        if (
+            type(chat_id) is not int
+            or chat_id != self.chat_id
+            or not _server_message_id(message_id)
+        ):
+            raise VaultError(
+                "remote_identity", "A referência não é uma mensagem final do canal autorizado."
+            )
+
+    def _purge_call(self, kind: str, **params) -> dict:
+        request = {"@type": kind, "chat_id": self.chat_id, **params}
+        with self._td.policy._permit_purge_request(request):
+            try:
+                result = self._td.call(request, timeout=PURGE_TIMEOUT)
+            except TdRequestError as exc:
+                if exc.code == 404 or (
+                    exc.code == 400 and exc.message in {"Message not found", "MESSAGE_ID_INVALID"}
+                ):
+                    raise VaultError(
+                        "delete_unconfirmed", "A TDLib não confirmou a ausência da mensagem."
+                    ) from None
+                if exc.code == 400 and (
+                    exc.message
+                    in {
+                        "MESSAGE_DELETE_FORBIDDEN",
+                        "CHAT_ADMIN_REQUIRED",
+                        "CHANNEL_PRIVATE",
+                        "Can't access the chat",
+                        "Message can't be deleted",
+                        "Message can't be deleted for everyone",
+                    }
+                    or (
+                        exc.message.startswith("Can't find info about ")
+                        and exc.message.endswith(" to get a message from it")
+                    )
+                ):
+                    raise VaultError("forbidden", "A operação foi negada pelo Telegram.") from None
+                raise
+        if not isinstance(result, dict):
+            raise VaultError("delete_unconfirmed", "Resposta de exclusão da TDLib inválida.")
+        return result
+
+    def get_document(self, chat_id: int, message_id: int) -> RemoteDocument | None:
+        self._check_purge_ref(chat_id, message_id)
+        with self._operation():
+            return self._get_purge_document(message_id)
+
+    def reconcile_document(
+        self, chat_id: int, message_id: int, *, acknowledged: bool = False
+    ) -> RemoteDocument | None:
+        self._check_purge_ref(chat_id, message_id)
+        with self._operation():
+            return self._get_purge_document(message_id, uncertain=True, acknowledged=acknowledged)
+
+    def _get_purge_document(
+        self, message_id: int, *, uncertain: bool = False, acknowledged: bool = False
+    ) -> RemoteDocument | None:
+        result = self._purge_call("getMessages", message_ids=[message_id])
+        messages = result.get("messages")
+        if (
+            result.get("@type") != "messages"
+            or not isinstance(messages, list)
+            or len(messages) != 1
+        ):
+            raise VaultError("delete_unconfirmed", "Resposta de consulta da TDLib ambígua.")
+        if messages[0] is None:
+            # A remoção otimista pode mascarar até uma resposta positiva do servidor. O
+            # binlog da TDLib também pode repor o marcador local ao reabrir o perfil.
+            with self._td.policy._lock:
+                session_ack = self._td.policy._delete_acknowledged.get(message_id)
+            if (uncertain or session_ack is False) and not (acknowledged or session_ack is True):
+                raise VaultError(
+                    "delete_unconfirmed",
+                    "Ausência sem resposta confirmada de exclusão. O cache da TDLib pode ocultar o volume.",
+                )
+            return None
+        try:
+            msg = messages[0]
+            doc = self._doc(msg) if msg["@type"] == "message" else None
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            doc = None
+        if (
+            doc is None
+            or type(doc.ref.chat_id) is not int
+            or not _server_message_id(doc.ref.message_id)
+            or (doc.ref.chat_id, doc.ref.message_id) != (self.chat_id, message_id)
+            or not isinstance(doc.ref.unique_id, str)
+            or type(doc.size) is not int
+            or doc.size <= 0
+        ):
+            raise VaultError("remote_identity", "A consulta não retornou o documento esperado.")
+        return doc
+
+    @contextmanager
+    def _authorize_purge_volume(
+        self, expected: RemoteDocument, on_acknowledged: Callable[[], None]
+    ):
+        self._check_purge_ref(expected.ref.chat_id, expected.ref.message_id)
+        try:
+            cap = parse_caption(expected.caption) or {}
+        except (AttributeError, TypeError, RecursionError):
+            cap = {}
+        owner, digest = cap.get("u"), cap.get("h")
+        index, total = cap.get("i"), cap.get("n")
+        if not (
+            isinstance(owner, str)
+            and UUID.fullmatch(owner)
+            and isinstance(digest, str)
+            and HEX.fullmatch(digest)
+            and type(index) is int
+            and type(total) is int
+            and 0 <= index < total
+            and expected.caption == build_caption(owner, index, total, digest)
+            and isinstance(expected.ref.unique_id, str)
+            and expected.ref.unique_id
+            and type(expected.size) is int
+            and expected.size > 0
+        ):
+            raise VaultError(
+                "remote_identity", "Somente volumes comprovados do VaultGram podem ser removidos."
+            )
+        scope = self._td.policy._purge_scope
+        if getattr(scope, "volume", None) is not None:
+            raise VaultError("forbidden", "Já existe uma autorização de volume ativa.")
+        scope.volume = expected
+        scope.on_acknowledged = on_acknowledged
+        try:
+            yield
+        finally:
+            scope.volume = None
+            scope.on_acknowledged = None
+
+    def delete_document(self, expected: RemoteDocument) -> None:
+        mid = expected.ref.message_id
+        self._check_purge_ref(expected.ref.chat_id, mid)
+        policy = self._td.policy
+        if getattr(policy._purge_scope, "volume", None) != expected:
+            raise VaultError("forbidden", "O volume não foi autorizado pelo executor de exclusão.")
+        with self._operation():
+            found = self._get_purge_document(mid)
+            if found is None:
+                return
+            if found != expected:
+                raise VaultError(
+                    "remote_identity", "A identidade do volume diverge da confirmação local."
+                )
+            properties = self._purge_call("getMessageProperties", message_id=mid)
+            allowed = properties.get("can_be_deleted_for_all_users")
+            if properties.get("@type") != "messageProperties" or type(allowed) is not bool:
+                raise VaultError(
+                    "delete_unconfirmed", "A TDLib não confirmou as permissões de exclusão."
+                )
+            if not allowed:
+                raise VaultError(
+                    "forbidden", "O Telegram não autoriza remover o volume para todos."
+                )
+            result = self._purge_call("deleteMessages", message_ids=[mid], revoke=True)
+            if result.get("@type") != "ok":
+                raise VaultError("delete_unconfirmed", "A TDLib não confirmou a remoção do volume.")
+            with policy._lock:
+                policy._delete_acknowledged[mid] = True
+            policy._purge_scope.on_acknowledged()
 
     def _cancel_file(self, request: dict) -> None:
         try:
@@ -552,66 +828,158 @@ class TdlibTransport:
         return None
 
 
+def _authenticated_td(
+    config_dir: Path,
+    data_dir: Path,
+    policy: Policy,
+    *,
+    allow_env: bool,
+    prompt,
+    report,
+    tdjson_path: Path | None,
+) -> Td:
+    def reject_prompt(_kind: str) -> str:
+        raise VaultError("auth_required", "A sessão existente exige autenticação.")
+
+    try:
+        api_id, api_hash = load_credentials(config_dir, allow_env=allow_env)
+        if not 0 < api_id < 2**31 or not isinstance(api_hash, str) or not api_hash:
+            raise ValueError
+    except (SystemExit, OSError, ValueError, KeyError, TypeError):
+        raise VaultError(
+            "auth_required", "Credenciais do perfil de armazenamento indisponíveis."
+        ) from None
+    try:
+        backend = CtypesTdjson(tdjson_path) if tdjson_path is not None else None
+        td = Td(policy=policy, backend=backend) if backend is not None else Td(policy=policy)
+    except (OSError, AttributeError):
+        raise VaultError("config", "Biblioteca TDLib indisponível ou incompatível.") from None
+    try:
+        td.retain_file_events = False
+        authenticate(
+            td,
+            api_id,
+            api_hash,
+            prompt=prompt or reject_prompt,
+            report=report or (lambda _: None),
+            config_dir=config_dir,
+            data_dir=data_dir,
+        )
+    except BaseException as error:
+        td.close()
+        if isinstance(error, (AuthError, OSError)):
+            raise VaultError("auth_required", "Falha ao abrir a sessão do armazenamento.") from None
+        raise
+    return td
+
+
+def _private_channel_group(adapter: TdlibTransport, *, require_owner: bool) -> int:
+    chat_id = adapter.chat_id
+    info = adapter._call("getChat")
+    kind = info.get("type") or {}
+    group_id = TDLIB_CHANNEL_ID_BASE - chat_id
+    if (
+        type(info.get("id")) is not int
+        or info["id"] != chat_id
+        or not isinstance(kind, dict)
+        or kind.get("@type") != "chatTypeSupergroup"
+        or kind.get("is_channel") is not True
+        or type(kind.get("supergroup_id")) is not int
+        or kind["supergroup_id"] != group_id
+    ):
+        raise VaultError(
+            "forbidden", "O canal configurado não corresponde à identidade autorizada."
+        )
+    adapter._td.policy.group_id = group_id
+    group = adapter._td.call({"@type": "getSupergroup", "supergroup_id": group_id})
+    if (
+        group.get("@type") != "supergroup"
+        or group.get("id") != group_id
+        or group.get("is_channel") is not True
+        or (group.get("usernames") or {}).get("active_usernames")
+        or group.get("has_linked_chat") is not False
+    ):
+        raise VaultError("forbidden", "O armazenamento exige um canal privado sem grupo vinculado.")
+    if require_owner:
+        status = group.get("status") or {}
+        if status.get("@type") != "chatMemberStatusCreator" or status.get("is_member") is not True:
+            raise VaultError(
+                "forbidden", "A conta precisa ser proprietária e membro do canal para publicar."
+            )
+        if (
+            type(info.get("message_auto_delete_time")) is not int
+            or info["message_auto_delete_time"] != 0
+        ):
+            raise VaultError(
+                "forbidden",
+                "O canal precisa estar com a expiração de mensagens do Telegram desativada.",
+            )
+    return group_id
+
+
+@contextmanager
+def _open_channel(
+    profile: StorageProfile,
+    *,
+    prompt,
+    report,
+    allow_test_purge=False,
+    bind_identity=True,
+    tdjson_path: Path | None = None,
+) -> Iterator[TdlibTransport]:
+    identity = profile.identity
+    test = identity.environment == "test"
+    policy = VaultTestPolicy(identity.chat_id) if test else VaultChannelPolicy(identity.chat_id)
+    td = _authenticated_td(
+        profile.config_dir,
+        profile.data_dir,
+        policy,
+        allow_env=test,
+        prompt=prompt,
+        report=report,
+        tdjson_path=tdjson_path,
+    )
+    adapter = TdlibTransport(td, identity.chat_id, identity=identity if bind_identity else None)
+    try:
+        with adapter._operation():
+            _private_channel_group(adapter, require_owner=not test)
+            if test and allow_test_purge is True:
+                policy._enable_purge()
+        yield adapter
+    finally:
+        with adapter._lock:
+            td.close()
+
+
+@contextmanager
+def open_storage_session(
+    profile: StorageProfile,
+    *,
+    catalog_path: Path | None = None,
+    tdjson_path: Path | None = None,
+    prompt: Callable[[str], str] | None = None,
+    report: Callable[[str], None] | None = None,
+) -> Iterator[TdlibTransport]:
+    """Abre um perfil explícito. O catálogo existente é conferido antes da sessão TDLib."""
+    profile.validate()
+    path = profile.catalog_path if catalog_path is None else catalog_path
+    if path.exists() or path.is_symlink():
+        with Catalog(path, identity=profile.identity):
+            pass
+    with _open_channel(profile, prompt=prompt, report=report, tdjson_path=tdjson_path) as adapter:
+        yield adapter
+
+
 @contextmanager
 def open_test_session(
     *,
     prompt: Callable[[str], str] | None = None,
     report: Callable[[str], None] | None = None,
+    allow_purge: bool = False,
 ) -> Iterator[TdlibTransport]:
-    """Abre a sessão existente no perfil de teste. Callback ausente proíbe novo login."""
-    try:
-        if TEST_CHAT.is_symlink():
-            raise ValueError
-        chat_id = json.loads(TEST_CHAT.read_text())["chat_id"]
-        if type(chat_id) is not int or not chat_id < 0:
-            raise ValueError
-    except (OSError, ValueError, KeyError, TypeError):
-        raise VaultError("config", "Canal VaultGram Test não configurado.") from None
-
-    def reject_prompt(_kind: str) -> str:
-        raise VaultError("auth_required", "A sessão existente exige autenticação.")
-
-    policy = VaultTestPolicy(chat_id)
-    try:
-        api_id, api_hash = load_credentials()
-    except (SystemExit, OSError, ValueError, KeyError):
-        raise VaultError("auth_required", "Configuração de autenticação indisponível.") from None
-    td = Td(policy=policy)
-    td.retain_file_events = False
-    adapter = TdlibTransport(td, chat_id)
-    try:
-        try:
-            authenticate(
-                td,
-                api_id,
-                api_hash,
-                prompt=prompt or reject_prompt,
-                report=report or (lambda _: None),
-            )
-        except AuthError:
-            raise VaultError("auth_required", "Falha na autenticação do Telegram.") from None
-        with adapter._operation():
-            info = adapter._call("getChat")
-            kind = info.get("type", {})
-            if (
-                info.get("id") != chat_id
-                or info.get("title") != "VaultGram Test"
-                or kind.get("@type") != "chatTypeSupergroup"
-                or not kind.get("is_channel")
-                or type(kind.get("supergroup_id")) is not int
-            ):
-                raise VaultError("forbidden", "Identidade do canal de teste divergente.")
-            policy.group_id = kind["supergroup_id"]
-            group = td.call({"@type": "getSupergroup", "supergroup_id": policy.group_id})
-            if (
-                not group.get("is_channel")
-                or (group.get("usernames") or {}).get("active_usernames")
-                or group.get("has_linked_chat")
-            ):
-                raise VaultError(
-                    "forbidden", "O armazenamento de teste precisa ser um canal privado."
-                )
+    """Entrada legada da PoC. O smoke ainda pode escolher um namespace de teste próprio."""
+    profile = load_storage_profile(CONFIG_DIR, DATA_DIR, "test")
+    with _open_channel(
+        profile, prompt=prompt, report=report, allow_test_purge=allow_purge, bind_identity=False
+    ) as adapter:
         yield adapter
-    finally:
-        with adapter._lock:
-            td.close()

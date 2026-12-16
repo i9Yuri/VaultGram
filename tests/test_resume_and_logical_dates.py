@@ -104,6 +104,8 @@ def test_pending_transfer_created_before_metadata_migration_still_resumes(tmp_pa
     con.execute("ALTER TABLE transfer DROP COLUMN pause_reason")
     con.execute("ALTER TABLE transfer DROP COLUMN priority")
     con.execute("ALTER TABLE transfer DROP COLUMN defer_count")
+    con.execute("DROP TABLE purge_volume")
+    con.execute("DROP TABLE purge_job")
     con.execute("PRAGMA user_version=3")
     con.commit()
     con.close()

@@ -1,8 +1,10 @@
 """Janela principal do VaultGram para Plasma."""
 
 import os
+import re
 import sys
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import (
     QEvent,
@@ -44,7 +46,7 @@ from vaultgram.core.contracts import Change
 
 from .controller import ACTIVE, Listing, Route
 from .icons import icon
-from .models import FileModel, FileSortProxy
+from .models import EXPIRATION_COLUMN, FileModel, FileSortProxy, human_bytes, retention_display
 from .pages import (
     DetailsPanel,
     SettingsPage,
@@ -91,6 +93,25 @@ EMPTY = {
 }
 
 
+PURGE_BLOCKERS = {
+    "outside_trash": "Há itens fora da lixeira.",
+    "missing": "Há itens que já não existem no catálogo.",
+    "invalid_hierarchy": "A hierarquia da lixeira está inconsistente.",
+    "invalid_node": "Há registros inválidos na seleção.",
+    "incomplete_node": "Há arquivos cujo envio ainda não foi concluído.",
+    "transfer_pending": "Há transferências pendentes ou que ainda podem ser retomadas.",
+    "publication_uncertain": "Há publicações no Telegram sem confirmação.",
+    "unconfirmed_volume": "Há volumes sem confirmação de envio.",
+    "invalid_manifest": "Há manifestos inválidos ou de outro canal.",
+    "invalid_checkpoint_reference": "Há referências inválidas em registros de transferência.",
+    "invalid_publication_reference": "Há referências inválidas em registros de publicação.",
+    "invalid_journal_reference": "Há referências inválidas no histórico do catálogo.",
+    "reference_conflict": "Há volumes com referências divergentes.",
+    "recovery_metadata": "A seleção aponta para documentos necessários à recuperação do catálogo.",
+    "ownership_unknown": "Não foi possível comprovar a propriedade de alguns volumes.",
+}
+
+
 class VaultWindow(QMainWindow):
     def __init__(self, controller, settings):
         super().__init__()
@@ -106,6 +127,7 @@ class VaultWindow(QMainWindow):
         self._session_state = "connecting"
         self._session_text = "Abrindo a sessão do Telegram…"
         self._details_id = None
+        self._retention_refresh = 0.0
         self._closing = False
         self._close_ready = False
         self._view = "list"
@@ -179,6 +201,7 @@ class VaultWindow(QMainWindow):
 
         self.file_controls = self._file_controls()
         workspace.addWidget(self.file_controls)
+        workspace.addWidget(self._purge_panel())
 
         self.pages = QStackedWidget()
         self.files = self._files()
@@ -251,9 +274,8 @@ class VaultWindow(QMainWindow):
         self.connection_label = label("Conectando", "state", wrap=True)
         self.connection_label.setAccessibleName("Estado da conexão com Telegram")
         layout.addWidget(self.connection_label)
-        layout.addWidget(
-            label("VaultGram Test", "environment"), alignment=Qt.AlignmentFlag.AlignLeft
-        )
+        self.storage_sidebar = label("VaultGram Test", "environment")
+        layout.addWidget(self.storage_sidebar, alignment=Qt.AlignmentFlag.AlignLeft)
         return sidebar
 
     def _tool(self, glyph, name, slot, *, checkable=False):
@@ -349,6 +371,144 @@ class VaultWindow(QMainWindow):
         bar.setLayout(layout)
         return bar
 
+    def _purge_panel(self):
+        panel = QWidget()
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.setSpacing(6)
+        self.purge_actions = QWidget()
+        actions = row()
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.purge_button = button("Excluir definitivamente…", self._plan_selected_purge)
+        self.empty_trash_button = button(
+            "Esvaziar lixeira…", lambda: self.controller.plan_purge(None)
+        )
+        actions.addWidget(self.purge_button)
+        actions.addWidget(self.empty_trash_button)
+        actions.addStretch()
+        self.purge_actions.setLayout(actions)
+        panel_layout.addWidget(self.purge_actions)
+
+        layout = row()
+        self.purge_note = label("", "muted", wrap=True)
+        self.purge_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.purge_resume = button("Retomar exclusão", self.controller.resume_purge)
+        layout.addWidget(self.purge_note, 1)
+        layout.addWidget(self.purge_resume)
+        panel_layout.addLayout(layout)
+        self.purge_panel = panel
+        return panel
+
+    def _update_purge_panel(self):
+        controller = self.controller
+        operation = controller.purge_operation
+        trash = self.route.page == "trash"
+        pending = controller.purge_pending
+        text = ""
+        if pending:
+            if operation is not None and operation.state not in {"done", "rejected"}:
+                stage = {
+                    "reserved": "Exclusão pendente",
+                    "tombstone": "Aguardando confirmação no catálogo remoto",
+                    "deleting": "Exclusão em andamento"
+                    if controller.purge_running
+                    else "Exclusão pendente",
+                }[operation.state]
+                parts = [
+                    stage + ".",
+                    f"{operation.confirmed_volumes} de {operation.total_volumes} volumes confirmados.",
+                ]
+                if operation.uncertain_volumes:
+                    parts.append(f"Confirmações incertas: {operation.uncertain_volumes}.")
+                if operation.error_message:
+                    parts.append(operation.error_message)
+                text = " ".join(parts)
+            else:
+                text = "Reservando a exclusão…"
+            text += " Alterações no catálogo e transferências ficam bloqueadas enquanto houver uma reserva."
+            if not controller.purge_available:
+                text += " A exclusão está desabilitada nesta sessão."
+        elif trash and controller.ready:
+            if not controller.purge_available:
+                text = "A exclusão definitiva está desabilitada nesta sessão. A exclusão automática também está desabilitada. Os itens ainda podem ser restaurados."
+            elif operation and operation.state == "done":
+                text = "Exclusão concluída."
+            elif operation and operation.state == "rejected":
+                text = operation.error_message or "O lote foi rejeitado. Revise a seleção."
+        self.purge_note.setText(text)
+        self.purge_note.setVisible(bool(text))
+        self.purge_actions.setVisible(trash)
+        self.purge_panel.setVisible(trash or bool(text))
+        self.purge_resume.setVisible(pending and not controller.purge_running)
+        self.purge_resume.setEnabled(
+            controller.ready
+            and controller.purge_available
+            and not controller.purge_running
+            and operation is not None
+            and pending
+        )
+
+    def _purge_changed(self):
+        self._update_retention()
+        self._command_changed(self.controller.command_busy)
+
+    def _plan_selected_purge(self):
+        nodes = self._selected()
+        if self.route.page == "trash" and nodes and self.purge_button.isEnabled():
+            self.controller.plan_purge(tuple(node.id for node in nodes))
+
+    def _show_purge_plan(self, plan):
+        if self.route.page != "trash" or not self.controller.mutations_allowed:
+            return
+        if plan.blockers:
+            reasons = dict.fromkeys(
+                PURGE_BLOCKERS.get(
+                    blocker.code, "O catálogo não pôde confirmar a segurança da exclusão."
+                )
+                for blocker in plan.blockers
+            )
+            summary = "\n".join(reasons)
+            dialog = QMessageBox(
+                QMessageBox.Icon.Warning,
+                "Exclusão bloqueada",
+                summary,
+                QMessageBox.StandardButton.Ok,
+                self,
+            )
+        elif not plan.node_ids:
+            self._feedback("A lixeira não tem itens para excluir.")
+            return
+        else:
+            scope = "Esvaziar lixeira" if plan.selection is None else "Excluir definitivamente"
+            summary = (
+                f"{plan.file_count} {'arquivo' if plan.file_count == 1 else 'arquivos'} e "
+                f"{plan.folder_count} {'pasta' if plan.folder_count == 1 else 'pastas'}. "
+                f"Tamanho lógico: {human_bytes(plan.logical_size)}.\n\n"
+                "Esta operação é irreversível. Depois da exclusão, os itens não poderão ser restaurados."
+            )
+            if plan.shared_volumes:
+                summary += "\n\nOs volumes utilizados por outros itens serão preservados."
+            dialog = QMessageBox(
+                QMessageBox.Icon.Warning,
+                scope,
+                summary,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                self,
+            )
+            dialog.setDefaultButton(QMessageBox.StandardButton.No)
+            dialog.setEscapeButton(QMessageBox.StandardButton.No)
+            dialog.button(QMessageBox.StandardButton.Yes).setText(scope)
+            dialog.button(QMessageBox.StandardButton.No).setText("Voltar")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+
+        def confirmed(result):
+            if result == QMessageBox.StandardButton.Yes and not plan.blockers:
+                self.controller.start_purge(plan)
+
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.finished.connect(confirmed)
+        dialog.open()
+
     def _files(self):
         self.file_model = FileModel(self)
         self.file_sort = FileSortProxy(self.file_model, self)
@@ -386,7 +546,7 @@ class VaultWindow(QMainWindow):
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, width in {1: 99, 2: 103, 3: 163, 4: 105}.items():
+        for col, width in {1: 99, 2: 103, 3: 163, 4: 105, EXPIRATION_COLUMN: 151}.items():
             self.table.setColumnWidth(col, width)
         self._sort_column = (
             (0, False),
@@ -441,6 +601,8 @@ class VaultWindow(QMainWindow):
         controller.catalog_changed.connect(self._load)
         controller.details_changed.connect(self._show_details)
         controller.command_changed.connect(self._command_changed)
+        controller.purge_changed.connect(self._purge_changed)
+        controller.purge_planned.connect(self._show_purge_plan)
         controller.progress_changed.connect(self._progress)
         controller.error.connect(self._error)
         controller.activity.connect(self._feedback)
@@ -454,6 +616,16 @@ class VaultWindow(QMainWindow):
         self.settings_page.queue_mode_changed.connect(self.controller.set_queue_mode)
         self.settings_page.reconnect.connect(self._reconnect)
         self.settings_page.recovery.connect(self._recover)
+        panel = self.settings_page.storage_panel
+        panel.create.connect(self._create_storage)
+        panel.discover.connect(self._discover_storage)
+        panel.recover.connect(self._recover_storage)
+        panel.resume.connect(self._resume_storage)
+        panel.switch.connect(self._switch_storage)
+        controller.storage_prompt.connect(self._prompt_storage)
+        controller.storage_changed.connect(self._storage_changed)
+        controller.profile_opened.connect(self._profile_opened)
+        self._storage_changed()
         QApplication.instance().styleHints().colorSchemeChanged.connect(self._system_theme)
 
         self.search_timer = QTimer(self)
@@ -538,6 +710,12 @@ class VaultWindow(QMainWindow):
         browsing = self.route.page not in {"transfers", "settings"}
         self.crumb.setVisible(browsing)
         self.file_controls.setVisible(browsing)
+        trash = self.route.page == "trash"
+        self.table.setColumnHidden(EXPIRATION_COLUMN, not trash)
+        self.table.setColumnHidden(4, trash)
+        self.table.setColumnHidden(3, trash and self.details_button.isChecked())
+        self.grid.setGridSize(QSize(168, 122) if trash else QSize(148, 98))
+        self._update_retention()
         self.details_panel.setVisible(browsing and self.details_button.isChecked())
         self._selection_changed()
 
@@ -706,6 +884,28 @@ class VaultWindow(QMainWindow):
             self._show_content()
         self.controller.browse(self.route)
 
+    def _update_retention(self):
+        listing = self._listing
+        data = {}
+        if self.route.page == "trash" and listing and listing.route == self.route:
+            operation = self.controller.purge_operation
+            reserved = (
+                set(operation.node_ids)
+                if operation and operation.state not in {"done", "rejected"}
+                else set()
+            )
+            data = {
+                entry.node_id: retention_display(
+                    entry,
+                    blocked=entry.node_id in listing.blocked_expiration,
+                    pending=entry.node_id in reserved,
+                    enabled=self.controller.purge_available,
+                )
+                for entry in listing.retention
+            }
+        self.file_model.set_retention(data)
+        self.details_panel.show_expiration(data.get(self._details_id))
+
     def _show_listing(self, listing: Listing):
         if listing.route != self.route:
             return
@@ -714,6 +914,8 @@ class VaultWindow(QMainWindow):
         self._listing = listing
         self._browse_error = ""
         self.file_model.replace(listing.nodes)
+        self._retention_refresh = monotonic() + 60
+        self._update_retention()
         if selected and self.file_model.nodes != old:
             selection = self.table.selectionModel()
             for source_row, node in enumerate(listing.nodes):
@@ -816,6 +1018,14 @@ class VaultWindow(QMainWindow):
         for widget in (self.download_button, self.move_button, self.favorite_button):
             widget.setVisible(visible and not trash)
         self.trash_button.setVisible(visible)
+        self.purge_button.setVisible(trash and visible)
+        self.empty_trash_button.setVisible(trash)
+        purge_allowed = usable and self.controller.purge_available
+        self.purge_button.setEnabled(purge_allowed and trash and visible)
+        self.empty_trash_button.setEnabled(
+            purge_allowed and trash and bool(self._listing and self._listing.nodes)
+        )
+        self._update_purge_panel()
         self.download_button.setEnabled(usable and files and not trash)
         self.move_button.setEnabled(usable and visible and not trash)
         self.favorite_button.setEnabled(usable and visible and not trash)
@@ -851,6 +1061,7 @@ class VaultWindow(QMainWindow):
     def _toggle_details(self, visible: bool):
         self.settings.setValue("details", visible)
         self.details_panel.setVisible(visible and self.route.page in EMPTY)
+        self.table.setColumnHidden(3, visible and self.route.page == "trash")
         self._selection_changed()
 
     def _open_details(self):
@@ -860,6 +1071,7 @@ class VaultWindow(QMainWindow):
     def _show_details(self, node_id, data):
         if node_id == self._details_id:
             self.details_panel.show_node(*data)
+            self.details_panel.show_expiration(self.file_model.retention.get(node_id))
 
     def _context(self, view, pos):
         idx = view.indexAt(pos)
@@ -877,7 +1089,9 @@ class VaultWindow(QMainWindow):
                 menu.addAction("Restaurar", self._trash_restore).setEnabled(
                     self.trash_button.isEnabled()
                 )
-                menu.addAction("Exclusão definitiva indisponível").setEnabled(False)
+                menu.addAction("Excluir definitivamente…", self._plan_selected_purge).setEnabled(
+                    self.purge_button.isEnabled()
+                )
             else:
                 if len(nodes) == 1 and nodes[0].kind == "folder":
                     menu.addAction("Abrir pasta", self._enter)
@@ -1075,13 +1289,123 @@ class VaultWindow(QMainWindow):
         self.controller.refresh()
         self._feedback("Atualização solicitada.")
 
+    def _storage_changed(self):
+        controller = self.controller
+        self.settings_page.storage_panel.update_storage(
+            controller.active_identity if controller.ready else None,
+            controller.profile,
+            controller.setup_status,
+            controller.setup_discovery,
+            controller.storage_message,
+            available=controller.storage is not None,
+            busy=controller.storage_busy,
+        )
+        self.storage_sidebar.setText(
+            "VaultGram Produção" if controller.profile == "production" else "VaultGram Test"
+        )
+        self._selection_changed()
+        if controller.storage_busy:
+            self.settings_page.connect_button.setEnabled(False)
+            self.settings_page.recover_button.setEnabled(False)
+        elif self._session_state != "connecting":
+            self.settings_page.connect_button.setEnabled(True)
+            self.settings_page.recover_button.setEnabled(controller.ready)
+
+    def _profile_opened(self, profile):
+        current = self.settings.value("storage_profile", "test", type=str)
+        if profile != current:
+            self.settings.setValue("storage_profile", profile)
+            self.settings.sync()
+            self.search.clear()
+            self._search_origin = Route()
+            self._listing = None
+            self._history = [Route()]
+            self._history_index = 0
+            self.file_model.replace(())
+            self._set_route(Route(), history=False)
+
+    def _create_storage(self):
+        namespace, ok = QInputDialog.getText(
+            self, "Armazenamento de produção", "Namespace", text="arquivos"
+        )
+        if not ok:
+            return
+        title, ok = QInputDialog.getText(self, "Canal privado", "Título do canal", text="VaultGram")
+        if ok and self._confirm(
+            "Criar canal privado?",
+            "Será criado um canal dedicado na conta de produção. O perfil de teste será preservado.",
+        ):
+            self.controller.create_storage(namespace.strip(), title.strip(), confirm=True)
+
+    def _discover_storage(self):
+        text, ok = QInputDialog.getText(
+            self, "Procurar armazenamentos", "IDs TDLib dos canais separados por espaço ou vírgula"
+        )
+        if not ok:
+            return
+        try:
+            ids = tuple(int(value) for value in re.split(r"[\s,;]+", text.strip()))
+        except ValueError:
+            self._feedback("Informe IDs numéricos TDLib dos canais privados.", True)
+            return
+        self.controller.discover_storage(ids)
+
+    def _recover_storage(self, identity):
+        if self._confirm(
+            "Recuperar armazenamento selecionado?",
+            f"Canal {identity.chat_id} · Namespace {identity.namespace}. O catálogo existente será preservado.",
+        ):
+            self.controller.recover_storage(identity)
+
+    def _resume_storage(self):
+        status = self.controller.setup_status
+        if status and status.state == "channel_uncertain":
+            text, ok = QInputDialog.getText(
+                self,
+                "Confirmar canal criado",
+                "ID TDLib do canal cuja descrição contém a marca exibida",
+            )
+            if ok:
+                try:
+                    channel_id = int(text)
+                except ValueError:
+                    self._feedback("Informe o ID numérico do canal.", True)
+                    return
+                self.controller.resume_storage(channel_id=channel_id)
+        else:
+            self.controller.resume_storage()
+
+    def _switch_storage(self, profile):
+        if self._confirm(
+            "Trocar perfil de armazenamento?",
+            "O VaultGram reabrirá a sessão do perfil selecionado. Cada catálogo fica no seu próprio perfil.",
+        ):
+            self.controller.switch_profile(profile, concurrency_preference(self.settings))
+
+    def _prompt_storage(self, kind, respond):
+        if self._closing:
+            respond(None)
+            return
+        prompts = {
+            "phone": "Telefone com código do país",
+            "code": "Código do Telegram",
+            "password": "Senha de duas etapas",
+        }
+        text, accepted = QInputDialog.getText(
+            self,
+            "Autenticar produção",
+            prompts.get(kind, "Credencial"),
+            QLineEdit.EchoMode.Password if kind == "password" else QLineEdit.EchoMode.Normal,
+        )
+        respond(text if accepted else None)
+
     def _recover(self):
         if not self.controller.can_recover:
             self._feedback("Aguarde a tarefa de rede atual para recuperar o catálogo.", True)
             return
         if self._confirm(
             "Recuperar catálogo remoto?",
-            "O VaultGram consultará as revisões do canal VaultGram Test e aplicará as alterações faltantes ao banco local.",
+            "O VaultGram consultará as revisões do canal autorizado e aplicará as alterações faltantes ao banco local.",
         ):
             self.controller.recover()
 
@@ -1112,7 +1436,11 @@ class VaultWindow(QMainWindow):
         self.settings_page.connect_button.setEnabled(state != "connecting")
         self.settings_page.recover_button.setEnabled(self.controller.ready)
         self.settings_page.session_hint.setVisible(state == "auth_required")
-        if state == "auth_required":
+        if state == "auth_required" and self.controller.profile == "production":
+            self.settings_page.session_hint.setText(
+                "Use a configuração de produção com as credenciais do perfil de produção."
+            )
+        elif state == "auth_required":
             self.settings_page.session_hint.setText(
                 "Para renovar a sessão existente, execute no terminal do VaultGram:\n"
                 ".venv/bin/python -m vaultgram.poc.validate login\nDepois use Reconectar."
@@ -1135,7 +1463,7 @@ class VaultWindow(QMainWindow):
         )
         self.connection_label.setToolTip(message)
         self.search.setEnabled(self.controller.ready)
-        self._selection_changed()
+        self._storage_changed()
         if state == "ready" and was_opening:
             self._feedback("Catálogo local disponível.")
         if state in {"ready", "recovery_required"} and (was_opening or not self._listing):
@@ -1146,8 +1474,9 @@ class VaultWindow(QMainWindow):
             self._feedback(message, True)
 
     def _command_changed(self, busy):
-        self.transfers.set_busy(busy)
-        self.transfer_drawer.set_busy(busy)
+        blocked = busy or self.controller.purge_pending
+        self.transfers.set_busy(blocked)
+        self.transfer_drawer.set_busy(blocked)
         self._selection_changed()
         if busy:
             self._feedback("Aplicando a operação…")
@@ -1181,6 +1510,9 @@ class VaultWindow(QMainWindow):
             dialog.exec()
 
     def _progress(self, progress):
+        if self.route.page == "trash" and monotonic() >= self._retention_refresh:
+            self._retention_refresh = monotonic() + 60
+            self._load()
         self.transfers.update_progress(progress)
         self.transfer_drawer.update_progress(progress)
         active = sum(s.state in ACTIVE for s in progress.transfers)

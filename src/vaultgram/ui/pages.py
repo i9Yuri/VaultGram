@@ -46,6 +46,7 @@ from .models import (
     human_eta,
     original_date_text,
 )
+from .storage_panel import StoragePanel
 from .widgets import button, label, row
 
 
@@ -83,6 +84,7 @@ class DetailsPanel(QWidget):
             ("type", "Tipo"),
             ("size", "Tamanho"),
             ("location", "Localização"),
+            ("expiration", "Expiração na lixeira"),
             ("group_original", "Informações do arquivo original"),
             ("source_created", "Criado em"),
             ("source_modified", "Modificado em"),
@@ -131,6 +133,13 @@ class DetailsPanel(QWidget):
         for heading in self.groups.values():
             heading.hide()
         self.copy.hide()
+
+    def show_expiration(self, info):
+        title, value = self.fields["expiration"]
+        title.setVisible(info is not None)
+        value.setVisible(info is not None)
+        value.setText(info[0] if info else "")
+        value.setToolTip(info[1] if info else "")
 
     def show_node(self, node, parents, facts) -> None:
         count, downloaded = facts
@@ -870,7 +879,8 @@ class SettingsPage(QWidget):
         column.addLayout(transfer)
         column.addSpacing(12)
         column.addWidget(label("Telegram e catálogo", "subhead"))
-        column.addWidget(label("VaultGram Test · Ambiente de testes", "muted"))
+        self.storage_panel = StoragePanel()
+        column.addWidget(self.storage_panel)
         column.addWidget(self.status)
         column.addWidget(self.session_hint)
         actions = row(self.connect_button, self.recover_button)

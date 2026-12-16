@@ -13,8 +13,18 @@ O VaultGram opera integralmente na máquina do usuário, sem servidores intermed
 - **Fila persistente e escalonamento inteligente:** controle de pausa manual/automática, retomada, cancelamento, priorização manual e alternância entre *Fila inteligente* (padrão) e *Ordem de chegada*. Arquivos pequenos utilizam faixa expressa concorrente com prioridade nativa da TDLib sem interromper transferências grandes, com preempção cooperativa entre volumes e proteção anti-inanição.
 - **Preservação de timestamps:** captura em UTC da data de criação (birth time via `statx`, quando suportado) e modificação original separadas das datas do VaultGram, com restauração do `mtime` após download íntegro.
 - **Catálogo virtual e busca:** pastas hierárquicas, download recursivo de pastas (incluindo subpastas vazias), renomeação e movimentação lógica sem retransmissão de volumes, busca global (SQLite FTS5), favoritos, recentes e lixeira.
-- **Catálogo recuperável:** publicação de manifestos, journal de operações e snapshots no canal remoto, permitindo reconstrução completa do catálogo local em caso de perda do banco.
+- **Catálogo recuperável:** publicação de manifestos, journal de operações e snapshots no canal remoto, permitindo reconstruir as revisões publicadas em caso de perda do banco local.
 - **Interface desktop:** visualizações em lista e grade, seleção por retângulo, drag-and-drop interno e envio externo do Dolphin, painel de detalhes e painel inferior expansível de transferências.
+
+## Armazenamento de produção e lixeira
+
+- **Perfis separados.** Em **Configurações → Telegram e catálogo**, é possível criar um canal privado dedicado, descobrir um armazenamento por IDs informados, recuperar um catálogo ou retomar a configuração. Produção usa canal distinto do teste, identidade própria (canal, namespace e versão do protocolo), credenciais, sessão, cache e SQLite separados. A recuperação preserva catálogos locais existentes. A troca de perfil exige sincronização do catálogo e resolução das transferências e exclusões pendentes.
+- **Lixeira e retenção.** O prazo de 30 dias em UTC é exibido na lixeira. O executor persistente de exclusão definitiva tem confirmação, tombstone remoto e checkpoints por volume. O desktop mantém a exclusão física desabilitada, inclusive para itens vencidos. Sem recibo de exclusão, a ausência no cache mantém o lote pendente.
+- **Volumes órfãos.** O núcleo tem um inventário local somente leitura para identificar volumes em uso, recuperáveis, descartáveis ou incertos. A remoção física de órfãos ainda não foi implementada.
+
+Use **um único escritor por canal e namespace**, inclusive entre dispositivos. A recuperação depende do journal e dos snapshots acessíveis e cobre alterações publicadas. Volumes cujo catálogo ainda não foi publicado podem ficar órfãos após a perda do SQLite local.
+
+A referência de validação desta consolidação é **319 testes aprovados**. Provisionamento, recuperação e troca de perfil de produção, retenção e execução de exclusão foram exercitados com simulação ou stubs. A operação desses fluxos em um armazenamento real de produção ainda precisa de validação.
 
 ## Arquitetura
 

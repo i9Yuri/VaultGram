@@ -50,7 +50,7 @@ Antes: `db.sqlite` 644, `tdlib_db`/`tdlib_files` 750, `results`/`poc_work` 755 (
 - O repositório pai (monorepo) não foi auditado além de `VaultGram`.
 
 ## 7. Operações da API
-Permitidas pela política (`src/vaultgram/poc/policy.py`): login (`setTdlibParameters`, `setAuthenticationPhoneNumber`, `checkAuthenticationCode/Password`), `close`, `getOption`; leitura restrita ao canal permitido (`getChat`, `getMessage`, `getChatHistory`, `searchChatMessages`); escrita: `sendMessage` (só no canal permitido); `getRemoteFile`, `getSupergroup`; `downloadFile`/`deleteFile` (apaga só a cópia local do cache do TDLib) apenas para arquivos vistos em respostas do canal permitido. Condicionais por flag explícita no comando: `createNewSupergroupChat` (`create-channel`) e `logOut` (`logout`). **Não existe** exclusão, edição, encaminhamento nem saída de chats; `deleteMessages` e afins são negados mesmo no canal permitido.
+Permitidas pela política (`src/vaultgram/poc/policy.py`): login (`setTdlibParameters`, `setAuthenticationPhoneNumber`, `checkAuthenticationCode/Password`), `close`, `getOption`; leitura restrita ao canal permitido (`getChat`, `getMessage`, `getChatHistory`, `searchChatMessages`); escrita: `sendMessage` (só no canal permitido); `getRemoteFile`, `getSupergroup`; `downloadFile`/`deleteFile` (apaga só a cópia local do cache do TDLib) apenas para arquivos vistos em respostas do canal permitido. Condicionais por flag explícita no comando: `createNewSupergroupChat` (`create-channel`) e `logOut` (`logout`). A política base nega exclusão, edição, encaminhamento e saída de chats. O adaptador de teste aplica a autorização específica descrita abaixo.
 
 ## 8 e 9. Restrição ao canal e acesso a outras conversas
 - Antes: `--chat-id` e `--pick` (`getChats`) do PoC antigo aceitavam qualquer chat, e o padrão enviava para Mensagens Salvas. O código foi removido.
@@ -66,8 +66,24 @@ Permitidas pela política (`src/vaultgram/poc/policy.py`): login (`setTdlibParam
 
 ## Núcleo v1
 
-`VaultTestPolicy` mantém a política de negação por padrão e exige o único canal configurado. A sessão verifica o título `VaultGram Test`, o tipo canal e ausência de username público ou conversação vinculada antes das operações do núcleo. O download confere canal, mensagem, ID único, legenda e hashes. O adaptador aceita apenas documentos identificados com `VG1`. O perfil `simulation` usa outro transporte e outra identidade de banco. O perfil de produção continua indisponível.
+`VaultChannelPolicy` mantém a negação por padrão e fixa um único canal. A sessão valida o ID do canal e do supergrupo, o tipo canal e a ausência de username público ou conversa vinculada antes das operações do núcleo. O download confere canal, mensagem, ID único, legenda e hashes. O adaptador aceita apenas documentos identificados com `VG1`. O perfil `simulation` usa outro transporte e outra identidade de banco. O contrato de produção exige um canal distinto do teste, sessão e catálogo próprios e identidade idêntica no transporte e no banco. A exclusão física em produção permanece bloqueada.
 
-`purge(confirm=True)` remove do catálogo somente a subárvore identificada na lixeira. O tombstone é reaplicado na reconstrução. A política continua negando `deleteMessages`, edição, criação de canal e revogação de sessão no adaptador do núcleo. A limpeza opcional via `deleteFile` se refere à cópia local recém-baixada e autorizada no cache do TDLib.
+`purge(confirm=True)` remove do catálogo somente a subárvore identificada na lixeira. O tombstone é reaplicado na reconstrução. A política continua negando edição, criação de canal e revogação de sessão no adaptador do núcleo. A limpeza opcional via `deleteFile` se refere à cópia local recém-baixada e autorizada no cache do TDLib.
 
 O controle de transferências autoriza o upload preliminar apenas para o caminho preparado pela operação, seu cancelamento apenas para o ID retornado e o cancelamento de download apenas para o ID ativo obtido no canal permitido. O cancelamento nunca chama `deleteMessages`.
+
+
+### Exclusão de volumes no perfil VaultGram Test
+
+O opt-in é exclusivo de uma sessão validada no canal privado configurado. O executor autoriza um volume de cada vez após confirmar o tombstone. A política restringe `getMessages`, `getMessageProperties` e `deleteMessages` às requisições exatas e ao canal autorizado. O adaptador confere a legenda canônica de volume, ID, UID e tamanho, exige permissão de exclusão para todos e envia um único ID com `revoke=true`.
+
+A TDLib 1.8.72 pode remover a mensagem do cache antes do retorno de `deleteMessages` e restaurar o marcador local pelo binlog ao reiniciar. O núcleo guarda o recibo positivo no SQLite separadamente do checkpoint final. 404, updates de cache, falhas de autorização ou comunicação e ausência após uma tentativa sem recibo não concluem a remoção. O opt-in permanece desligado no uso normal. A integração foi validada com stubs.
+
+Base consultada no checkout local do commit `13dc0eb`. [Esquema TDLib](https://github.com/tdlib/td/blob/13dc0eb1222c037858df722cb0141ec436bb23b2/td/generate/scheme/td_api.tl) · [Consulta, cache e replay do binlog](https://github.com/tdlib/td/blob/13dc0eb1222c037858df722cb0141ec436bb23b2/td/telegram/MessagesManager.cpp) · [Resposta de exclusão do servidor](https://github.com/tdlib/td/blob/13dc0eb1222c037858df722cb0141ec436bb23b2/td/telegram/MessageQueryManager.cpp)
+
+
+## Configuração inicial de produção
+
+A política de provisionamento autoriza a conta autenticada e uma solicitação de criação por sessão, ligada a uma intenção persistida com marca na descrição. A criação não aceita fórum, importação ou temporizador de remoção. A descoberta não enumera os chats da conta. Cada acesso usa um único ID indicado, com verificação do canal privado, do papel de proprietário/membro e do temporizador no início da sessão. Recuperação usa acesso somente leitura. O único documento publicável no transporte de configuração é o marcador de identidade `storage` v1.
+
+A TDLib 1.8.72 não expõe uma chave de idempotência para a criação. Após perda da resposta, a configuração exige confirmação pelo ID e pela marca antes de prosseguir. O catálogo é preparado separadamente e instalado com operação sem sobrescrita. As credenciais e a sessão permanecem fora do Git, e `deleteMessages` segue negado. Validação por stubs. [Esquema TDLib](https://github.com/tdlib/td/blob/13dc0eb1222c037858df722cb0141ec436bb23b2/td/generate/scheme/td_api.tl) · [Envio da criação em ChatManager](https://github.com/tdlib/td/blob/13dc0eb1222c037858df722cb0141ec436bb23b2/td/telegram/ChatManager.cpp)

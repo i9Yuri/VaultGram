@@ -1,14 +1,14 @@
 """Fachada para o adaptador de interface. Transferências não dependem de Qt."""
 
 import json
-import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from threading import Lock
 from typing import Literal
 
-from .catalog import Catalog, encode
+from .catalog import Catalog
 from .contracts import (
     MAX_VOLUME,
     Change,
@@ -19,19 +19,30 @@ from .contracts import (
     Transport,
     VaultError,
 )
+from .orphans import OrphanPlan, plan_orphans
+from .purge import PurgePlan, plan_purge
+from .purge_execution import PurgeExecution, PurgeStatus
 from .remote import RemoteStore
+from .retention import TrashRetention, plan_retention, trash_retention
 from .transfers import Transfers
 
 
 class VaultService:
-    def __init__(self, database: Path, transport: Transport, config: Config):
+    def __init__(
+        self,
+        database: Path,
+        transport: Transport,
+        config: Config,
+        *,
+        clock_ns: Callable[[], int] = time.time_ns,
+    ):
+        identity = config.identity
+        bound = getattr(transport, "storage_identity", None)
         if (
-            type(config.chat_id) is not int
-            or not config.chat_id
-            or transport.chat_id != config.chat_id
-            or config.environment not in {"simulation", "test"}
-            or transport.environment != config.environment
-            or not re.fullmatch(r"[a-z0-9_-]{1,40}", config.namespace)
+            transport.chat_id != identity.chat_id
+            or transport.environment != identity.environment
+            or (bound is not None and bound != identity)
+            or (identity.environment == "production" and bound != identity)
             or type(config.volume_size) is not int
             or not 1 <= config.volume_size <= MAX_VOLUME
             or type(config.concurrency) is not int
@@ -42,19 +53,13 @@ class VaultService:
         ):
             raise VaultError("config", "Configuração de armazenamento inválida.")
         self.config = config
-        self._catalog = Catalog(database)
-        self._service_lock = RLock()
+        self._catalog = Catalog(database, identity=identity)
+        self._service_lock = Lock()
         self._checked = False
         try:
-            identity = encode([config.environment, config.chat_id, config.namespace])
-            with self._catalog.transaction() as db:
-                db.execute("INSERT OR IGNORE INTO meta VALUES('identity',?)", (identity,))
-                if (
-                    db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
-                    != identity
-                ):
-                    raise VaultError("config", "O catálogo pertence a outro armazenamento.")
             self._remote = RemoteStore(self._catalog, transport, config)
+            self._purge = PurgeExecution(self._catalog, self._remote, clock_ns)
+            self._clock_ns = clock_ns
             self._transfers = Transfers(self._catalog, self._remote)
         except BaseException:
             self._catalog.close()
@@ -102,6 +107,66 @@ class VaultService:
 
     def trash(self):
         return self._catalog.trash()
+
+    def trash_retention(self) -> tuple[TrashRetention, ...]:
+        with self._catalog.transaction() as db:
+            return trash_retention(db, self._clock_ns())
+
+    def prepare_retention(self) -> PurgeStatus | None:
+        """Reserva um lote vencido ou recupera a reserva automática já existente."""
+        if not self.purge_available:
+            return None
+        with self._purge_operation():
+            if (pending := self._purge.pending()) is not None:
+                return pending if pending.automatic else None
+            now_ns = self._clock_ns()
+            with self._catalog.transaction() as db:
+                preview = plan_retention(db, self.config, now_ns)
+            if preview is None:
+                return None
+            return self._purge.reserve(preview, confirm=True, retention_checked_at_ns=now_ns)
+
+    def plan_orphans(self) -> OrphanPlan:
+        with self._catalog.transaction() as db:
+            return plan_orphans(db, self.config)
+
+    def plan_purge(self, node_ids: Sequence[str] | None = None) -> PurgePlan:
+        with self._catalog.transaction() as db:
+            return plan_purge(db, self.config, node_ids)
+
+    @contextmanager
+    def _purge_operation(self):
+        if not self._service_lock.acquire(blocking=False):
+            raise VaultError("busy", "A fila ou outra operação remota está em execução.")
+        try:
+            yield
+        finally:
+            self._service_lock.release()
+
+    def start_purge(self, preview: PurgePlan, *, confirm: bool = False) -> PurgeStatus:
+        """Reserva um plano confirmado para execução posterior."""
+        with self._purge_operation():
+            return self._purge.reserve(preview, confirm=confirm)
+
+    def run_purge(self, job_id: int) -> PurgeStatus:
+        """Executa ou retoma o lote reservado no transporte autorizado."""
+        with self._purge_operation():
+            return self._purge.run(job_id)
+
+    @property
+    def purge_available(self) -> bool:
+        """Indica se a sessão atual pode reservar e executar uma exclusão."""
+        try:
+            self._purge._transport()
+        except VaultError:
+            return False
+        return True
+
+    def purge_status(self, job_id: int) -> PurgeStatus:
+        return self._purge.status(job_id)
+
+    def purge_operations(self) -> tuple[PurgeStatus, ...]:
+        return self._purge.operations()
 
     def purge(self, node_id: str, *, confirm: bool = False) -> None:
         self._catalog.purge(node_id, confirm=confirm)
@@ -154,8 +219,17 @@ class VaultService:
     def queue_mode(self) -> str:
         return self._transfers.queue_mode()
 
-    def run_ready(self, stop_requested: Callable[[], bool] | None = None) -> list[TransferStatus]:
+    @contextmanager
+    def _normal_remote_operation(self):
+        with self._catalog.transaction() as db:
+            self._catalog.require_purge_idle(db)
         with self._service_lock:
+            with self._catalog.transaction() as db:
+                self._catalog.require_purge_idle(db)
+            yield
+
+    def run_ready(self, stop_requested: Callable[[], bool] | None = None) -> list[TransferStatus]:
+        with self._normal_remote_operation():
             with self._catalog.transaction() as db:
                 if self._remote.blocked_until(db) > time.time():
                     return []
@@ -167,13 +241,18 @@ class VaultService:
                 self._remote.sync()
             return result
 
+    def _recover(self) -> int:
+        restored = self._remote.recover()
+        self._checked = True
+        return restored
+
     def _ensure_reconciled(self) -> None:
         if not self._checked:
-            self.recover()
+            self._recover()
 
     def requires_initial_recovery(self) -> bool:
         """Detecta dados remotos em um banco novo sem aplicar revisões."""
-        with self._service_lock:
+        with self._normal_remote_operation():
             with self._catalog.transaction() as db:
                 if db.execute("SELECT 1 FROM journal LIMIT 1").fetchone():
                     return False
@@ -183,17 +262,15 @@ class VaultService:
             return exists
 
     def sync(self) -> int:
-        with self._service_lock:
+        with self._normal_remote_operation():
             self._ensure_reconciled()
             return self._remote.sync()
 
     def snapshot(self) -> MessageRef:
-        with self._service_lock:
+        with self._normal_remote_operation():
             self._ensure_reconciled()
             return self._remote.snapshot()
 
     def recover(self) -> int:
-        with self._service_lock:
-            restored = self._remote.recover()
-            self._checked = True
-            return restored
+        with self._normal_remote_operation():
+            return self._recover()

@@ -68,6 +68,10 @@ Expand-Source $locked['cpython-3.14.10-win-x64.tar.gz'] $pythonRoot 1
 Expand-Source $locked['td-13dc0eb.tar.gz'] $td 1
 Expand-Source $locked['vcpkg-2026.10.16.tar.gz'] $vcpkg 1
 $python = Join-Path $pythonRoot 'python.exe'
+Invoke-Checked $python @(
+    '-m', 'pip', 'install', '--index-url', 'https://pypi.org/simple', '--only-binary=:all:',
+    '--require-hashes', '--no-deps', '--force-reinstall', '-r', (Join-Path $windows 'requirements.txt')
+)
 $cmake = Join-Path $work 'cmake-3.31.10-windows-x86_64/bin/cmake.exe'
 if (-not (Test-Path -LiteralPath $cmake)) {
     Expand-Archive -Path $locked['cmake-3.31.10-windows-x86_64.zip'] -DestinationPath $work -Force
@@ -90,19 +94,6 @@ $gperf = Join-Path $vcpkg 'installed/x64-windows/tools/gperf/gperf.exe'
 Invoke-Checked $gperf @('--version')
 $tdBuild = Join-Path $work 'td-build'
 $toolchain = Join-Path $vcpkg 'scripts/buildsystems/vcpkg.cmake'
-Invoke-Checked $cmake @(
-    '-S', $td, '-B', $tdBuild, '-G', 'Visual Studio 17 2022', '-A', 'x64', '-T', 'v143,version=14.44',
-    "-DCMAKE_TOOLCHAIN_FILE=$toolchain", '-DVCPKG_TARGET_TRIPLET=x64-windows-static',
-    '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
-    "-DGPERF_EXECUTABLE:FILEPATH=$gperf"
-)
-Invoke-Checked $cmake @('--build', $tdBuild, '--config', 'Release', '--target', 'tdjson', '--parallel', "$Jobs")
-
-Invoke-Checked $python @(
-    '-m', 'pip', 'install', '--index-url', 'https://pypi.org/simple', '--only-binary=:all:',
-    '--require-hashes', '--no-deps', '--force-reinstall', '-r', (Join-Path $windows 'requirements.txt')
-)
-
 # Só esta pasta recém-criada alimenta o instalador.
 $stage = Join-Path $work ("stage-" + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($stage)
@@ -118,6 +109,15 @@ try {
     if ($cases.Count -ne 5 -or ($cases | Where-Object { $_.SelectSingleNode('skipped|failure|error') })) {
         throw 'Os cinco testes nativos Windows precisam passar.'
     }
+
+    Invoke-Checked $cmake @(
+        '-S', $td, '-B', $tdBuild, '-G', 'Visual Studio 17 2022', '-A', 'x64', '-T', 'v143,version=14.44',
+        "-DCMAKE_TOOLCHAIN_FILE=$toolchain", '-DVCPKG_TARGET_TRIPLET=x64-windows-static',
+        '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+        '-DTD_ENABLE_MULTI_PROCESSOR_COMPILATION=ON',
+        "-DGPERF_EXECUTABLE:FILEPATH=$gperf"
+    )
+    Invoke-Checked $cmake @('--build', $tdBuild, '--config', 'Release', '--target', 'tdjson', '--parallel', "$Jobs")
 
     $version = & $python -c "import sys, tomllib; print(tomllib.load(open(sys.argv[1], 'rb'))['project']['version'])" (Join-Path $project 'pyproject.toml')
     if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Versão inválida para o instalador.' }

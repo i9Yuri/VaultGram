@@ -77,7 +77,7 @@ jobs:
     # Mantém a fila Windows enquanto o job Linux de um novo commit avança.
     concurrency:
       group: distribution-${{ github.ref }}
-      cancel-in-progress: false
+      cancel-in-progress: true
     if: ${{ !github.event.repository.private }}
     runs-on: windows-2022
     timeout-minutes: 65
@@ -85,7 +85,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: native-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             dist/.build-windows/downloads
@@ -95,7 +96,17 @@ jobs:
           key: windows-2022-x64-${{ hashFiles('scripts/build-windows.ps1', 'scripts/windows/sources.lock') }}
       - name: Build, testes nativos e ciclo do instalador
         shell: pwsh
-        run: ./scripts/build-windows.ps1 -VerifyInstaller
+        run: ./scripts/build-windows.ps1 -Jobs 1 -VerifyInstaller
+      - name: Guardar compilação concluída
+        if: ${{ !cancelled() && steps.native-cache.outputs.cache-hit != 'true' && hashFiles('dist/.build-windows/td-build/Release/tdjson.dll') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            dist/.build-windows/downloads
+            dist/.build-windows/td-13dc0eb
+            dist/.build-windows/td-build
+            dist/.build-windows/vcpkg-2026.10.16/installed
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
       - name: Verificar SHA-256
         id: verify
         shell: pwsh

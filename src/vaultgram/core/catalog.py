@@ -117,12 +117,26 @@ MIGRATIONS = (
     """
     ALTER TABLE purge_job ADD COLUMN retention_checked_at_ns INTEGER;
     """,
+    """
+    ALTER TABLE transfer ADD COLUMN upload_fingerprint TEXT;
+    ALTER TABLE transfer ADD COLUMN upload_manifest TEXT;
+    """,
+    """
+    ALTER TABLE transfer ADD COLUMN dest_identity TEXT;
+    ALTER TABLE transfer ADD COLUMN download_stage TEXT;
+    """,
+    """
+    ALTER TABLE transfer ADD COLUMN telegram_import TEXT;
+    ALTER TABLE transfer ADD COLUMN verified_sha256 INTEGER CHECK(verified_sha256 IN (0,1));
+    ALTER TABLE node ADD COLUMN telegram_message_at INTEGER;
+    ALTER TABLE node ADD COLUMN integrity TEXT CHECK(integrity IN ('unknown','recorded','known'));
+    """,
 )
 NODE_FIELDS = tuple(f.name for f in fields(Node))
 RECORD_FIELDS = (*NODE_FIELDS, "manifest")
 # Campos acrescentados depois da v1 do journal: ausentes em registros antigos e nunca apagados por eles.
 ACCESS_ACTIONS = ("open", "favorite")
-OPTIONAL_FIELDS = ("source_created_at", "source_modified_at")
+OPTIONAL_FIELDS = ("source_created_at", "source_modified_at", "telegram_message_at", "integrity")
 
 
 def name_key(name: str) -> str:
@@ -142,7 +156,11 @@ def encode(value) -> str:
 
 
 def node_from(row: sqlite3.Row) -> Node:
-    return Node(**{key: bool(row[key]) if key == "favorite" else row[key] for key in NODE_FIELDS})
+    values = {key: row[key] for key in NODE_FIELDS}
+    values["favorite"] = bool(row["favorite"])
+    if values["integrity"] is None and values["sha256"]:
+        values["integrity"] = "known"
+    return Node(**values)
 
 
 class Catalog:
@@ -255,13 +273,20 @@ class Catalog:
     def require_purge_idle(cls, db: sqlite3.Connection) -> None:
         if cls.purge_pending(db):
             raise VaultError(
-                "purge_pending", "Conclua a exclusão pendente antes de alterar o catálogo."
+                "purge_pending", "Conclua o lote pendente antes de excluir ou recuperar itens."
+            )
+
+    @staticmethod
+    def require_purge_tombstone(db: sqlite3.Connection) -> None:
+        if db.execute("SELECT 1 FROM purge_job WHERE state IN ('reserved','tombstone')").fetchone():
+            raise VaultError(
+                "purge_pending", "Aguarde a confirmação da exclusão no catálogo remoto."
             )
 
     @contextmanager
     def mutation(self) -> Iterator[sqlite3.Connection]:
         with self.transaction() as db:
-            self.require_purge_idle(db)
+            self.require_purge_tombstone(db)
             yield db
 
     @staticmethod
@@ -478,7 +503,8 @@ class Catalog:
     def purge(self, node_id: str, *, confirm: bool = False) -> None:
         if confirm is not True:
             raise VaultError("confirmation_required", "Exclusão exige confirmação explícita.")
-        with self.mutation() as db:
+        with self.transaction() as db:
+            self.require_purge_idle(db)
             row = self.require(db, node_id)
             if row["trashed_at"] is None or row["state"] != "ready":
                 raise VaultError("invalid_state", "Exclusão exige um objeto na lixeira.")

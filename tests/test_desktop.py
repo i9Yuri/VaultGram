@@ -394,3 +394,71 @@ def test_list_rubber_band_selects_rows_from_blank_area(app):
         assert not band.isVisible()
     finally:
         table.close()
+
+
+def test_navy_overrides_legacy_appearance(app, tmp_path):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtGui import QColor, QPalette
+    from PySide6.QtWidgets import QComboBox, QToolTip
+
+    from vaultgram.ui.window import VaultWindow
+
+    previous = app.palette()
+    previous_font = app.font()
+    previous_tooltip = QToolTip.palette()
+    system_palette = QPalette()
+    system_palette.setColor(QPalette.ColorRole.Window, QColor("white"))
+    system_palette.setColor(QPalette.ColorRole.Highlight, QColor("magenta"))
+    app.setPalette(system_palette)
+    settings = QSettings(str(tmp_path / "legacy.ini"), QSettings.Format.IniFormat)
+    settings.setValue("theme", "light")
+    window = VaultWindow(DesktopController(None), settings)
+    try:
+        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+            palette = app.palette()
+            assert palette.color(group, QPalette.ColorRole.Window).name() == "#080f1c"
+            assert palette.color(group, QPalette.ColorRole.Base).name() == "#152238"
+            assert palette.color(group, QPalette.ColorRole.Highlight).name() == "#27466d"
+            assert palette.color(group, QPalette.ColorRole.ToolTipText).name() == "#edf2f9"
+        assert window.settings_page.theme.text() == "VaultGram Navy"
+        assert not isinstance(window.settings_page.theme, QComboBox)
+    finally:
+        window.close()
+        app.setPalette(previous)
+        app.setFont(previous_font)
+        QToolTip.setPalette(previous_tooltip)
+
+
+def test_file_actions_fit_beside_details_at_minimum_width(app, tmp_path):
+    from PySide6.QtCore import QSettings
+
+    from vaultgram.ui.window import VaultWindow
+
+    window = VaultWindow(
+        DesktopController(None),
+        QSettings(str(tmp_path / "compact.ini"), QSettings.Format.IniFormat),
+    )
+    window.resize(window.minimumSize())
+    window.show()
+    try:
+        window._toggle_details(True)
+        window.file_controls.show()
+        actions = (
+            window.download_button,
+            window.move_button,
+            window.favorite_button,
+            window.trash_button,
+        )
+        for action in actions:
+            action.show()
+        app.processEvents()
+        for control in (*actions, window.sort):
+            assert control.width() >= control.sizeHint().width()
+        assert window.sort.mapTo(window, QPoint()).y() > actions[-1].mapTo(window, QPoint()).y()
+
+        window.resize(1366, 768)
+        app.processEvents()
+        action_bottom = actions[-1].mapTo(window, actions[-1].rect().bottomLeft()).y()
+        assert window.sort.mapTo(window, QPoint()).y() < action_bottom
+    finally:
+        window.close()

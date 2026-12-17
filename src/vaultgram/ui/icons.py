@@ -7,6 +7,8 @@ from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
+from .theme import NAVY
+
 BRAND = Path(__file__).with_name("assets") / "vaultgram.svg"
 
 PATHS = {
@@ -44,7 +46,7 @@ PATHS = {
 
 
 @lru_cache(maxsize=160)
-def icon(name: str, color: str = "#a8b4c4") -> QIcon:
+def icon(name: str, color: str = NAVY["muted"]) -> QIcon:
     if name == "brand":
         return QIcon(str(BRAND))
     paths = PATHS[name]

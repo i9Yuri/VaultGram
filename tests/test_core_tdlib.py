@@ -95,6 +95,15 @@ def test_tdlib_history_pages_are_scoped_and_pending_is_not_resent():
     assert exc.value.code == "network"
 
 
+def test_history_failure_by_caption_is_not_a_receipt_for_the_current_send():
+    td = StubTd()
+    old = message(110, pending=True)
+    old["sending_state"] = {"@type": "messageSendingStateFailed"}
+    td.pages = [[old], []]
+    adapter = TdlibTransport(td, CHAT)
+    assert adapter.find(CAPTION) is None
+
+
 def test_tdlib_rejects_foreign_and_mismatched_refs_before_downloading():
     td = StubTd()
     adapter = TdlibTransport(td, CHAT)

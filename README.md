@@ -4,7 +4,7 @@ Aplicativo desktop pessoal, local e privado para armazenamento e organização d
 
 ## Visão geral
 
-O VaultGram opera integralmente na máquina do usuário, sem servidores intermediários, contêineres ou serviços externos. A interface gráfica em PySide6 comunica-se exclusivamente com o núcleo local em Python, que mantém o catálogo hierárquico em SQLite e publica revisões incrementais e manifestos em um canal privado dedicado do Telegram por meio da biblioteca oficial TDLib.
+O VaultGram opera integralmente na máquina do usuário, sem servidor intermediário próprio ou contêineres. A interface gráfica em PySide6 comunica-se exclusivamente com o núcleo local em Python, que mantém o catálogo hierárquico em SQLite e publica revisões incrementais e manifestos em um canal privado dedicado do Telegram por meio da biblioteca oficial TDLib.
 
 ## Principais capacidades
 
@@ -13,18 +13,22 @@ O VaultGram opera integralmente na máquina do usuário, sem servidores intermed
 - **Fila persistente e escalonamento inteligente:** controle de pausa manual/automática, retomada, cancelamento, priorização manual e alternância entre *Fila inteligente* (padrão) e *Ordem de chegada*. Arquivos pequenos utilizam faixa expressa concorrente com prioridade nativa da TDLib sem interromper transferências grandes, com preempção cooperativa entre volumes e proteção anti-inanição.
 - **Preservação de timestamps:** captura em UTC da data de criação (birth time via `statx`, quando suportado) e modificação original separadas das datas do VaultGram, com restauração do `mtime` após download íntegro.
 - **Catálogo virtual e busca:** pastas hierárquicas, download recursivo de pastas (incluindo subpastas vazias), renomeação e movimentação lógica sem retransmissão de volumes, busca global (SQLite FTS5), favoritos, recentes e lixeira.
+- **Importação do Telegram:** em **Novo → Importar do Telegram**, escolha uma origem explícita, busque documentos e copie documentos avulsos ou conjuntos VaultGram com manifesto v1 para o canal dedicado. A fila permite retomar a operação e o conteúdo é copiado dentro do Telegram, sem reupload pelo desktop. Origens restritas, documentos sem tamanho confirmado e manifestos legados da PoC ficam fora desse fluxo.
 - **Catálogo recuperável:** publicação de manifestos, journal de operações e snapshots no canal remoto, permitindo reconstruir as revisões publicadas em caso de perda do banco local.
-- **Interface desktop:** visualizações em lista e grade, seleção por retângulo, drag-and-drop interno e envio externo do Dolphin, painel de detalhes e painel inferior expansível de transferências.
+- **Interface desktop:** lista e grade, seleção por retângulo, movimentação por arraste, envio pelo Dolphin, painel de detalhes e painel inferior expansível de transferências. A identidade fixa **VaultGram Navy** usa azul-marinho em superfícies e azul suave para foco e progresso. Em janelas estreitas, os grupos da barra de arquivos passam para duas linhas. [Paleta oficial](docs/DESKTOP.md#identidade-visual-vaultgram-navy)
 
 ## Armazenamento de produção e lixeira
 
 - **Perfis separados.** Em **Configurações → Telegram e catálogo**, é possível criar um canal privado dedicado, descobrir um armazenamento por IDs informados, recuperar um catálogo ou retomar a configuração. Produção usa canal distinto do teste, identidade própria (canal, namespace e versão do protocolo), credenciais, sessão, cache e SQLite separados. A recuperação preserva catálogos locais existentes. A troca de perfil exige sincronização do catálogo e resolução das transferências e exclusões pendentes.
 - **Lixeira e retenção.** O prazo de 30 dias em UTC é exibido na lixeira. O executor persistente de exclusão definitiva tem confirmação, tombstone remoto e checkpoints por volume. O desktop mantém a exclusão física desabilitada, inclusive para itens vencidos. Sem recibo de exclusão, a ausência no cache mantém o lote pendente.
-- **Volumes órfãos.** O núcleo tem um inventário local somente leitura para identificar volumes em uso, recuperáveis, descartáveis ou incertos. A remoção física de órfãos ainda não foi implementada.
+- **Volumes órfãos.** A manutenção em Configurações mostra o inventário local de volumes em uso, recuperáveis, descartáveis ou incertos. A limpeza manual persistente, com confirmação e retomada, funciona em simulação. Nos perfis TDLib de teste e produção, o inventário é somente leitura.
 
-Use **um único escritor por canal e namespace**, inclusive entre dispositivos. A recuperação depende do journal e dos snapshots acessíveis e cobre alterações publicadas. Volumes cujo catálogo ainda não foi publicado podem ficar órfãos após a perda do SQLite local.
+## Limitações operacionais
 
-A referência de validação desta consolidação é **319 testes aprovados**. Provisionamento, recuperação e troca de perfil de produção, retenção e execução de exclusão foram exercitados com simulação ou stubs. A operação desses fluxos em um armazenamento real de produção ainda precisa de validação.
+- Use **um único escritor por canal e namespace**, inclusive entre dispositivos. A recuperação depende dos snapshots e do journal acessíveis e cobre alterações publicadas. A perda do SQLite após um envio ainda sem publicação no catálogo pode deixar volumes órfãos.
+- Envios legados com evidência parcial de integridade exigem novo enfileiramento. Publicações ambíguas aguardam comprovação da tentativa. A montagem segura de downloads usa descritores, `/proc/self/fd` e hard links no Linux.
+- Importação, provisionamento e troca de perfil de produção, retenção e fluxos de exclusão foram exercitados com transporte simulado ou stubs. A validação operacional desses fluxos com uma conta real continua pendente. A exclusão física permanece desabilitada no desktop.
+- A versão desktop tem como alvo Linux x86_64. Windows e Android seguem fora do suporte atual.
 
 ## Arquitetura
 
@@ -38,7 +42,7 @@ Detalhes adicionais estão documentados em `docs/ARCHITECTURE.md`, `docs/CORE_AP
 
 ## Segurança e privacidade
 
-- **Política deny-by-default:** toda requisição enviada à TDLib passa por `vaultgram.poc.policy.Policy`, restringindo leitura e escrita ao canal privado autorizado e bloqueando acesso ou alteração de outras conversas.
+- **Política deny-by-default:** toda requisição à TDLib passa por `vaultgram.poc.policy.Policy`. A escrita é restrita ao canal autorizado. A importação permite consultar documentos somente na origem escolhida explicitamente e preserva as mensagens de origem.
 - **Isolamento de credenciais:** `api_id`, `api_hash`, chave do banco TDLib (`0600`) e arquivos de sessão permanecem fora do repositório em `~/.config/vaultgram` e `~/.local/share/vaultgram` (diretórios `0700`, `umask 077`).
 - **Criptografia local:** o banco de sessão da TDLib é cifrado com chave aleatória de 32 bytes.
 
@@ -70,12 +74,14 @@ Para instalar o atalho no menu de aplicativos do KDE Plasma:
 ## Testes e qualidade
 
 ```bash
-.venv/bin/pytest -q
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q
 .venv/bin/ruff check src tests
 .venv/bin/ruff format --check src tests
+git diff --check -- .
+.venv/bin/python -m vaultgram --check-ui
 ```
 
-Os testes automatizados utilizam transporte simulado em memória e não realizam conexões reais ao Telegram.
+A suíte automatizada usa transporte simulado em memória e stubs da TDLib. O smoke test offscreen abre a interface com uma sessão simulada. [Resultado consolidado](PROJECT_CONTEXT.md#consolidação-do-desktop-253)
 
 ## Licença
 

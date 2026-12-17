@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 from .controller import ACTIVE
 from .icons import icon
 from .models import (
+    DIRECTIONS,
     STATES,
     TransferModel,
     TransferProgressDelegate,
@@ -47,7 +48,8 @@ from .models import (
     original_date_text,
 )
 from .storage_panel import StoragePanel
-from .widgets import button, label, row
+from .theme import NAVY
+from .widgets import AdaptiveToolbar, ElidedLabel, button, label, row
 
 
 def downloads_path(settings: QSettings) -> str:
@@ -77,6 +79,7 @@ class DetailsPanel(QWidget):
         self.stack.setContentsMargins(0, 8, 0, 0)
         self.stack.setSpacing(4)
         self.name = label("Selecione um arquivo ou pasta", "subhead", wrap=True)
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
         self.stack.addWidget(self.name)
         self.fields = {}
         self.groups = {}
@@ -89,6 +92,7 @@ class DetailsPanel(QWidget):
             ("source_created", "Criado em"),
             ("source_modified", "Modificado em"),
             ("group_vault", "Informações do VaultGram"),
+            ("telegram_date", "Data da mensagem no Telegram"),
             ("added", "Adicionado em"),
             ("changed", "Última alteração"),
             ("opened", "Último acesso"),
@@ -113,6 +117,7 @@ class DetailsPanel(QWidget):
                 value.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             else:
                 value = label("", wrap=True)
+                value.setTextFormat(Qt.TextFormat.PlainText)
                 value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self.stack.addSpacing(7)
             self.stack.addWidget(title)
@@ -140,6 +145,11 @@ class DetailsPanel(QWidget):
         value.setVisible(info is not None)
         value.setText(info[0] if info else "")
         value.setToolTip(info[1] if info else "")
+        urgent = bool(info and info[2])
+        if value.property("urgent") != urgent:
+            value.setProperty("urgent", urgent)
+            value.style().unpolish(value)
+            value.style().polish(value)
 
     def show_node(self, node, parents, facts) -> None:
         count, downloaded = facts
@@ -148,7 +158,13 @@ class DetailsPanel(QWidget):
         if downloaded:
             integrity = "SHA-256 conferido em download neste dispositivo"
         elif node.sha256:
-            integrity = "SHA-256 registrado no manifesto"
+            integrity = (
+                "SHA-256 registrado na primeira leitura completa"
+                if node.integrity == "recorded"
+                else "SHA-256 registrado no manifesto"
+            )
+        elif node.integrity == "unknown":
+            integrity = "SHA-256 desconhecido até a primeira leitura completa"
         self.name.setText(node.name)
         is_file = node.kind == "file"
         self.groups["group_original"].setVisible(is_file)
@@ -164,6 +180,9 @@ class DetailsPanel(QWidget):
             if is_file
             else "",
             "added": date_text(node.created_at),
+            "telegram_date": date_text(node.telegram_message_at * 10**9)
+            if node.telegram_message_at is not None
+            else "",
             "changed": date_text(node.modified_at),
             "opened": date_text(node.opened_at),
             "volumes": str(count) if count is not None else "—",
@@ -211,9 +230,8 @@ class TransferPage(QWidget):
             self.tabs.addTab(group)
         self.tabs.setCurrentIndex(0)
         self.tabs.currentChanged.connect(self._tab_changed)
-        self.prioritize_button = button(
-            "Priorizar transferência", lambda: self._command("prioritize")
-        )
+        self.prioritize_button = button("Priorizar", lambda: self._command("prioritize"))
+        self.prioritize_button.setToolTip("Priorizar transferência")
         self.pause_button = button("Pausar", lambda: self._command("pause"))
         self.resume_button = button("Retomar", lambda: self._command("resume"))
         self.cancel_button = button("Cancelar", lambda: self._command("cancel"))
@@ -232,28 +250,32 @@ class TransferPage(QWidget):
         head.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         for col in (0, 2):
             head.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
-        for col, width in {1: 86, 3: 195, 4: 88, 5: 108, 6: 95}.items():
+        for col, width in {1: 74, 3: 178, 4: 82, 5: 94, 6: 72}.items():
             self.table.setColumnWidth(col, width)
         self.table.selectionModel().selectionChanged.connect(self._update_actions)
         self.empty = label(
             "Envios e downloads aparecem aqui quando entram na fila.", "muted", wrap=True
         )
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        bar = row(self.tabs)
-        bar.addStretch()
+        bar = AdaptiveToolbar()
+        tabs = row(self.tabs)
+        tabs.addStretch()
+        bar.add_group(tabs)
+        commands = row()
         for action in (
             self.prioritize_button,
             self.pause_button,
             self.resume_button,
             self.cancel_button,
         ):
-            bar.addWidget(action)
+            commands.addWidget(action)
+        bar.add_group(commands)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
         layout.addWidget(self.summary)
         layout.addWidget(self.total_bar)
-        layout.addLayout(bar)
+        layout.addWidget(bar)
         layout.addWidget(self.table, 1)
         layout.addWidget(self.empty, 1)
         self._busy = False
@@ -436,13 +458,13 @@ class _DrawerRow(QWidget):
 
         self.glyph = QLabel()
         self.glyph.setFixedSize(18, 18)
-        self.name = label("", "")
-        self.name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.name = ElidedLabel(mode=Qt.TextElideMode.ElideMiddle)
         self.name.setMinimumWidth(90)
-        self._full_name = ""
         self.direction = label("", "muted")
-        self.stage = label("", "muted")
+        self.stage = ElidedLabel(style="muted")
         self.stage.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.stage.setMinimumWidth(70)
+        self.stage.setMaximumWidth(240)
         self.metrics = label("", "muted")
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
@@ -491,30 +513,15 @@ class _DrawerRow(QWidget):
         self.setLayout(outer)
         self.update_status(status, busy=busy)
 
-    def _apply_elided_name(self) -> None:
-        avail = self.name.width()
-        if avail > 0:
-            self.name.setText(
-                self.name.fontMetrics().elidedText(
-                    self._full_name, Qt.TextElideMode.ElideMiddle, avail
-                )
-            )
-        else:
-            self.name.setText(self._full_name)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._apply_elided_name()
-
     def update_status(self, status, *, busy: bool = False) -> None:
         self._status = status
         self.glyph.setPixmap(
-            icon("upload" if status.direction == "up" else "download", "#739abf").pixmap(16, 16)
+            icon("upload" if status.direction != "down" else "download", NAVY["accent"]).pixmap(
+                16, 16
+            )
         )
-        self._full_name = status.name or "Transferência"
-        self.name.setToolTip(self._full_name)
-        self._apply_elided_name()
-        self.direction.setText("Envio" if status.direction == "up" else "Download")
+        self.name.setText(status.name or "Transferência")
+        self.direction.setText(DIRECTIONS[status.direction])
 
         indeterminate = status.state == "running" and not status.stage_determinate
         if status.state == "running" and status.stage_detail:
@@ -634,8 +641,9 @@ class TransferDrawer(QWidget):
         self.bar.clicked.connect(self.toggle)
         self.bar_icon = QLabel()
         self.bar_icon.setFixedSize(18, 18)
-        self.bar_icon.setPixmap(icon("transfers", "#739abf").pixmap(16, 16))
-        self.summary = label("Nenhuma transferência em andamento", "muted")
+        self.bar_icon.setPixmap(icon("transfers", NAVY["accent"]).pixmap(16, 16))
+        self.summary = ElidedLabel("Nenhuma transferência em andamento", "muted")
+        self.summary.setMinimumWidth(165)
         self.total_bar = QProgressBar()
         self.total_bar.setTextVisible(False)
         self.total_bar.setFixedHeight(5)
@@ -643,11 +651,11 @@ class TransferDrawer(QWidget):
         self.total_bar.hide()
         self.chevron = QLabel()
         self.chevron.setFixedSize(16, 16)
-        self.chevron.setPixmap(icon("chevron-up", "#b2bccb").pixmap(14, 14))
+        self.chevron.setPixmap(icon("chevron-up", NAVY["muted"]).pixmap(14, 14))
 
         bar_layout = row(self.bar_icon, self.summary, spacing=9)
         bar_layout.setContentsMargins(24, 6, 24, 6)
-        bar_layout.addStretch()
+        bar_layout.setStretch(1, 1)
         bar_layout.addWidget(self.total_bar)
         bar_layout.addWidget(self.chevron)
         self.bar.setLayout(bar_layout)
@@ -684,7 +692,7 @@ class TransferDrawer(QWidget):
             return
         self._expanded = expanded
         self.chevron.setPixmap(
-            icon("chevron-down" if expanded else "chevron-up", "#b2bccb").pixmap(14, 14)
+            icon("chevron-down" if expanded else "chevron-up", NAVY["muted"]).pixmap(14, 14)
         )
         self._animation.stop()
         if expanded:
@@ -753,15 +761,12 @@ class TransferDrawer(QWidget):
             for s in items
             if (s.state == "paused" and s.pause_reason != "auto") or s.state == "pausing"
         )
-        label_parts = [
-            f"{len(items)} não finalizada" if len(items) == 1 else f"{len(items)} não finalizadas"
-        ]
+        label_parts = ["1 não finalizada" if len(items) == 1 else f"{len(items)} não finalizadas"]
+        stage = ""
         if running_count:
             stage = next(
                 (s.stage_detail for s in items if s.state == "running" and s.stage_detail), ""
             )
-            if stage:
-                label_parts.append(stage)
         elif paused_count and not queued_count and not auto_paused_count:
             label_parts.append("Pausada" if paused_count == 1 else f"{paused_count} pausadas")
         elif auto_paused_count and not queued_count and not paused_count:
@@ -785,12 +790,13 @@ class TransferDrawer(QWidget):
             )
         if progress.current_speed and not indeterminate:
             label_parts.append(f"{human_bytes(progress.current_speed)}/s")
+        if stage:
+            label_parts.append(stage)
         self.summary.setText(" · ".join(label_parts))
         self.total_bar.setVisible(bool(progress.total or indeterminate))
 
 
 class SettingsPage(QWidget):
-    theme_changed = Signal(str)
     view_changed = Signal(str)
     queue_mode_changed = Signal(str)
     reconnect = Signal()
@@ -805,12 +811,7 @@ class SettingsPage(QWidget):
         self.session_hint.hide()
         self.download_folder = label(downloads_path(settings), "muted", wrap=True)
         self.download_folder.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.theme = QComboBox()
-        self.theme.addItem("Escuro", "dark")
-        self.theme.addItem("Claro", "light")
-        self.theme.addItem("Seguir o sistema", "system")
-        self.theme.setCurrentIndex(max(0, self.theme.findData(settings.value("theme", "dark"))))
-        self.theme.currentIndexChanged.connect(self._theme_changed)
+        self.theme = label("VaultGram Navy", "muted")
         self.view = QComboBox()
         self.view.addItem("Lista", "list")
         self.view.addItem("Grade", "grid")
@@ -896,11 +897,6 @@ class SettingsPage(QWidget):
         if path:
             self.settings.setValue("downloads", path)
             self.download_folder.setText(path)
-
-    def _theme_changed(self):
-        value = self.theme.currentData()
-        self.settings.setValue("theme", value)
-        self.theme_changed.emit(value)
 
     def _view_changed(self):
         self.view_changed.emit(self.view.currentData())

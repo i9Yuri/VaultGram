@@ -119,6 +119,7 @@ def test_stale_preview_and_missing_confirmation(storage):
 def test_shared_volumes_survive(storage):
     svc, remote, upload = storage
     owner, other = upload("owner"), upload("other")
+    exclusive = upload("exclusive")
     with svc._catalog.transaction() as db:
         values = [
             json.loads(db.execute("SELECT manifest FROM node WHERE id=?", (node,)).fetchone()[0])
@@ -127,11 +128,20 @@ def test_shared_volumes_survive(storage):
         values[1]["volumes"] = values[0]["volumes"]
         db.execute("UPDATE node SET manifest=? WHERE id=?", (encode(values[1]), other))
         db.execute("DELETE FROM volume WHERE node_id=?", (other,))
-    batch = reserve(svc, owner)
-    assert batch.total_volumes == 0
+    shared_ids = {volume["msg"] for volume in values[0]["volumes"]}
+    svc.change([Change(owner, "trash"), Change(exclusive, "trash")])
+    batch = svc.start_purge(svc.plan_purge([owner, exclusive]), confirm=True)
+    assert batch.total_volumes == 2
+    remote.after_delete = fail
+    assert svc.run_purge(batch.id).uncertain_volumes == 1
+    assert shared_ids <= remote.data.keys()
+    svc.change([Change(other, "rename", "preservado")])
+    svc.sync()
+    remote.after_delete = lambda: None
     assert svc.run_purge(batch.id).state == "done"
-    assert not remote.calls
-    assert svc.get(other).id == other
+    assert shared_ids <= remote.data.keys()
+    assert not shared_ids.intersection(remote.calls)
+    assert svc.get(other).name == "preservado"
 
 
 def test_reservation_excludes_running_workers_and_pending_transfers(storage, tmp_path):
@@ -193,12 +203,16 @@ def test_failure_before_tombstone_confirmation_preserves_volumes(storage, monkey
         waiting = svc.run_purge(batch.id)
         assert (waiting.state, waiting.error_code) == ("tombstone", "network")
         assert not remote.calls
+        assert_code("purge_pending", svc.mkdir, "blocked")
+        assert_code("purge_pending", svc.run_ready)
+        assert_code("purge_pending", svc.sync)
     assert svc.run_purge(batch.id).state == "done"
 
 
 def test_accepted_tombstone_with_lost_response_is_reconciled(storage):
     svc, remote, upload = storage
     node = upload("first")
+    other = upload("second")
     svc.change([Change(node, "trash")])
     svc.sync()
     batch = svc.start_purge(svc.plan_purge([node]), confirm=True)
@@ -207,12 +221,16 @@ def test_accepted_tombstone_with_lost_response_is_reconciled(storage):
     assert not remote.calls
     assert svc.run_purge(batch.id).state == "done"
     assert sum(b'"op":"purge"' in data for _, data in remote.data.values()) == 1
+    svc.change([Change(other, "trash")])
+    assert not svc.plan_purge([other]).blockers
 
 
 def test_restart_after_partial_deletion_recovers_uncertain_checkpoint(tmp_path):
     remote = PurgeTransportFake()
     path = tmp_path / "original.db"
     source = write_source(tmp_path)
+    independent = tmp_path / "other"
+    independent.write_bytes(b"independent")
 
     def interrupt():
         if len(remote.calls) == 2:
@@ -221,7 +239,9 @@ def test_restart_after_partial_deletion_recovers_uncertain_checkpoint(tmp_path):
     with vault(path, remote) as svc:
         tid = svc.enqueue_upload(source)
         svc.run_ready()
-        batch = reserve(svc, svc.transfer(tid).node_id)
+        deleted = svc.transfer(tid).node_id
+        svc.snapshot()
+        batch = reserve(svc, deleted)
         remote.after_delete = interrupt
         with pytest.raises(Interrupted):
             svc.run_purge(batch.id)
@@ -233,8 +253,30 @@ def test_restart_after_partial_deletion_recovers_uncertain_checkpoint(tmp_path):
         )
     with vault(path, remote) as reopened:
         assert reopened.purge_operations() == (status,)
-        assert_code("purge_pending", reopened.mkdir, "bloqueado")
-        assert reopened.run_purge(batch.id).state == "done"
+        folder = reopened.mkdir("independente")
+        other_upload = reopened.enqueue_upload(independent, folder)
+        reopened.run_ready()
+        other_id = reopened.transfer(other_upload).node_id
+        download = reopened.enqueue_download(other_id, tmp_path / "out")
+        reopened.run_ready()
+        assert reopened.transfer(download).state == "done"
+        assert (tmp_path / "out").read_bytes() == independent.read_bytes()
+        reopened.snapshot()
+        assert_code("not_found", reopened.get, deleted)
+        assert_code("not_found", reopened.enqueue_download, deleted, tmp_path / "missing")
+        reopened.change([Change(folder, "trash")])
+        assert_code("purge_pending", reopened.purge, folder, confirm=True)
+        assert_code("purge_pending", reopened.start_purge, reopened.plan_purge(), confirm=True)
+        assert_code("purge_pending", reopened.recover)
+        reopened.change([Change(folder, "restore")])
+        reopened.sync()
+        with vault(tmp_path / "restored.db", remote) as restored:
+            assert restored.recover() > 0
+            assert_code("not_found", restored.get, deleted)
+            assert restored.list(folder)[0].id == other_id
+        done = reopened.run_purge(batch.id)
+        assert done.state == "done"
+        assert reopened.run_purge(batch.id) == done
     assert len(remote.calls) == 4
     assert len(set(remote.calls)) == 4
 
@@ -253,6 +295,29 @@ def test_uncertain_rpc_does_not_accept_a_network_failure_as_absence(storage):
     remote.after_delete = lambda: None
     assert svc.run_purge(batch.id).state == "done"
     assert remote.calls.count(first) == 1
+
+
+def test_pending_purge_blocks_new_remote_revisions_on_resume(tmp_path):
+    remote = PurgeTransportFake()
+    path = tmp_path / "original.db"
+    source = write_source(tmp_path)
+    with vault(path, remote) as svc:
+        tid = svc.enqueue_upload(source)
+        svc.run_ready()
+        batch = reserve(svc, svc.transfer(tid).node_id)
+        remote.before_delete = fail
+        assert svc.run_purge(batch.id).state == "deleting"
+
+    with vault(tmp_path / "another-device.db", remote) as other:
+        other.recover()
+        foreign = other.mkdir("Another device")
+        other.sync()
+    remote.before_delete = lambda: None
+    with vault(path, remote) as reopened:
+        assert_code("catalog_conflict", reopened.sync)
+        assert_code("not_found", reopened.get, foreign)
+        assert reopened.run_purge(batch.id).error_code == "catalog_conflict"
+        assert remote.calls == []
 
 
 @pytest.mark.parametrize("bad_ref", ["foreign", "unknown", "remote_mismatch"])
@@ -297,9 +362,12 @@ def test_remote_change_after_reservation_forces_new_preview(storage, tmp_path):
     svc.mkdir("liberado")
 
 
-def test_retry_after_delete_fails_before_applying_it(storage):
+def test_retry_revalidates_volume_after_delete_fails_before_applying_it(storage):
     svc, remote, upload = storage
-    batch = reserve(svc, upload("first"))
+    node = upload("first")
+    svc.change([Change(node, "trash")])
+    plan = svc.plan_purge([node])
+    batch = svc.start_purge(plan, confirm=True)
     remote.before_delete = fail
     uncertain = svc.run_purge(batch.id)
     assert (uncertain.state, uncertain.confirmed_volumes, uncertain.uncertain_volumes) == (
@@ -309,6 +377,12 @@ def test_retry_after_delete_fails_before_applying_it(storage):
     )
     assert not remote.calls
     remote.before_delete = lambda: None
+    mid = plan.candidates[0].ref.message_id
+    original, data = remote.data[mid]
+    remote.data[mid] = (replace(original, ref=replace(original.ref, unique_id="different")), data)
+    assert svc.run_purge(batch.id).error_code == "remote_identity"
+    assert not remote.calls
+    remote.data[mid] = (original, data)
     assert svc.run_purge(batch.id).state == "done"
     assert len(remote.calls) == len(set(remote.calls)) == 2
 
@@ -381,7 +455,8 @@ def test_revalidate_parent_scope_detects_descendant_moved_to_other_trash(storage
     assert_code("purge_stale", svc.start_purge, plan, confirm=True)
 
 
-def test_adapter_opt_in_and_acknowledgement_survive_restart(tmp_path):
+@pytest.mark.parametrize("failure", ["acknowledged", "lost_reply", "cache_miss", "legacy_done"])
+def test_adapter_tombstone_and_receipt_survive_restart(tmp_path, failure):
     from contextlib import contextmanager
 
     from vaultgram.core.contracts import Config
@@ -392,6 +467,7 @@ def test_adapter_opt_in_and_acknowledgement_survive_restart(tmp_path):
         purge_enabled = False
         proof = None
         fail_reconcile = True
+        session_ack = False
 
         @contextmanager
         def _authorize_purge_volume(self, expected, on_acknowledged):
@@ -404,13 +480,18 @@ def test_adapter_opt_in_and_acknowledgement_survive_restart(tmp_path):
         def delete_document(self, expected):
             assert self.proof is not None and self.proof[0] == expected
             super().delete_document(expected)
+            if failure == "lost_reply":
+                fail()
+            self.session_ack = True
             self.proof[1]()
 
         def reconcile_document(self, chat_id, message_id, *, acknowledged=False):
-            if self.fail_reconcile:
+            if self.fail_reconcile and self.calls:
                 fail()
             doc = self.get_document(chat_id, message_id)
-            if doc is None and not acknowledged and self.proof is None and len(self.calls) == 1:
+            if failure in {"cache_miss", "legacy_done"} and self.fail_reconcile:
+                doc = None
+            if doc is None and not (acknowledged or self.session_ack):
                 raise VaultError("delete_unconfirmed", "Ausência sem prova.")
             return doc
 
@@ -429,12 +510,31 @@ def test_adapter_opt_in_and_acknowledgement_survive_restart(tmp_path):
         transport.purge_enabled = True
         batch = svc.start_purge(plan, confirm=True)
         failed = svc.run_purge(batch.id)
-        assert (failed.state, failed.error_code, failed.uncertain_volumes) == (
-            "deleting",
-            "network",
-            1,
-        )
+        assert failed.state == "deleting"
+        if failure in {"cache_miss", "legacy_done"}:
+            assert (failed.error_code, failed.confirmed_volumes, transport.calls) == (
+                "delete_unconfirmed",
+                0,
+                [],
+            )
+            if failure == "legacy_done":
+                with svc._catalog.transaction() as db:
+                    db.execute("UPDATE purge_volume SET state='done' WHERE job_id=?", (batch.id,))
+        else:
+            assert (failed.error_code, failed.uncertain_volumes) == ("network", 1)
     transport.fail_reconcile = False
+    transport.session_ack = False
     with VaultService(path, transport, config) as reopened:
-        assert reopened.run_purge(batch.id).state == "done"
+        if failure == "lost_reply":
+            assert reopened.run_purge(batch.id).error_code == "delete_unconfirmed"
+            assert reopened.mkdir("Disponível")
+        elif failure == "legacy_done":
+            status = reopened.purge_status(batch.id)
+            assert (status.confirmed_volumes, status.uncertain_volumes) == (0, 1)
+            transport.fail_reconcile = True
+            assert reopened.run_purge(batch.id).error_code == "delete_unconfirmed"
+            transport.fail_reconcile = False
+            assert reopened.run_purge(batch.id).state == "done"
+        else:
+            assert reopened.run_purge(batch.id).state == "done"
     assert len(transport.calls) == 1

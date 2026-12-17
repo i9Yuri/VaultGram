@@ -56,8 +56,10 @@ from .pages import (
     downloads_path,
     queue_mode_preference,
 )
+from .telegram_import import TelegramImportDialog
 from .theme import apply_theme
 from .widgets import (
+    AdaptiveToolbar,
     BreadcrumbButton,
     DropTargetButton,
     EmptyState,
@@ -109,6 +111,9 @@ PURGE_BLOCKERS = {
     "reference_conflict": "Há volumes com referências divergentes.",
     "recovery_metadata": "A seleção aponta para documentos necessários à recuperação do catálogo.",
     "ownership_unknown": "Não foi possível comprovar a propriedade de alguns volumes.",
+    "snapshot_history_incomplete": "O snapshot local não contém o histórico completo.",
+    "invalid_journal_history": "O histórico local do catálogo está incompleto ou inconsistente.",
+    "invalid_purge_checkpoint": "Há registros de exclusão inválidos.",
 }
 
 
@@ -145,7 +150,7 @@ class VaultWindow(QMainWindow):
         self._history_mouse_pressed = set()
         self._mouse_debug = os.environ.get("VAULTGRAM_MOUSE_DEBUG") == "1"
         QApplication.instance().installEventFilter(self)
-        self._apply_theme()
+        apply_theme(self)
         self.set_view(settings.value("view", "list", type=str))
         self._set_route(self.route, history=False)
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -236,6 +241,7 @@ class VaultWindow(QMainWindow):
             ("Nova pasta", "folder", self._mkdir),
             ("Enviar arquivos", "upload", self._upload_files),
             ("Enviar diretório", "folder", self._upload_directory),
+            ("Importar do Telegram", "download", self._import_telegram),
         ):
             self.new_menu.addAction(icon(glyph), title, action)
         self.new_button.setMenu(self.new_menu)
@@ -253,7 +259,6 @@ class VaultWindow(QMainWindow):
             if name == "drive":
                 item = DropTargetButton(title, None, title)
                 item.setObjectName("nav")
-                item.setProperty("glyph", glyph)
                 item.setIcon(icon(glyph))
                 item.setIconSize(QSize(18, 18))
                 item.clicked.connect(lambda _=False, name=name: self._set_route(Route(name)))
@@ -280,7 +285,6 @@ class VaultWindow(QMainWindow):
 
     def _tool(self, glyph, name, slot, *, checkable=False):
         result = QToolButton()
-        result.setProperty("glyph", glyph)
         result.setIcon(icon(glyph))
         result.setIconSize(QSize(18, 18))
         result.setAccessibleName(name)
@@ -322,9 +326,8 @@ class VaultWindow(QMainWindow):
         return top
 
     def _file_controls(self):
-        bar = QWidget()
-        layout = row()
-        layout.setContentsMargins(0, 1, 0, 1)
+        bar = AdaptiveToolbar()
+        actions = row()
         self.download_button = button("Baixar", self._download, glyph="download")
         self.move_button = button("Mover", self._move, glyph="move")
         self.favorite_button = button("Favoritar", self._favorite, glyph="star")
@@ -335,10 +338,11 @@ class VaultWindow(QMainWindow):
             self.move_button,
             self.favorite_button,
             self.trash_button,
-            self.selected_label,
         ):
-            layout.addWidget(widget)
-        layout.addStretch()
+            actions.addWidget(widget)
+        actions.addStretch()
+        self.file_actions = bar.add_group(actions)
+        layout = row(self.selected_label)
         self.sort = QComboBox()
         self.sort.setAccessibleName("Ordenação dos arquivos")
         self.sort.addItems(
@@ -368,7 +372,8 @@ class VaultWindow(QMainWindow):
         self.details_button.setChecked(self.settings.value("details", False, type=bool))
         for widget in (self.list_button, self.grid_button, self.details_button):
             layout.addWidget(widget)
-        bar.setLayout(layout)
+        options = bar.add_group(layout)
+        bar.layout().setAlignment(options, Qt.AlignmentFlag.AlignRight)
         return bar
 
     def _purge_panel(self):
@@ -383,6 +388,8 @@ class VaultWindow(QMainWindow):
         self.empty_trash_button = button(
             "Esvaziar lixeira…", lambda: self.controller.plan_purge(None)
         )
+        self.purge_button.setProperty("destructive", True)
+        self.empty_trash_button.setProperty("destructive", True)
         actions.addWidget(self.purge_button)
         actions.addWidget(self.empty_trash_button)
         actions.addStretch()
@@ -402,6 +409,7 @@ class VaultWindow(QMainWindow):
     def _update_purge_panel(self):
         controller = self.controller
         operation = controller.purge_operation
+        orphan_cleanup = operation is not None and operation.orphans
         trash = self.route.page == "trash"
         pending = controller.purge_pending
         text = ""
@@ -410,10 +418,27 @@ class VaultWindow(QMainWindow):
                 stage = {
                     "reserved": "Exclusão pendente",
                     "tombstone": "Aguardando confirmação no catálogo remoto",
-                    "deleting": "Exclusão em andamento"
-                    if controller.purge_running
-                    else "Exclusão pendente",
+                    "deleting": "Exclusão pendente",
                 }[operation.state]
+                if operation.state == "deleting":
+                    if controller.purge_running:
+                        stage = "Exclusão em andamento"
+                    elif operation.error_code in {
+                        "forbidden",
+                        "integrity",
+                        "remote_identity",
+                        "catalog_conflict",
+                        "orphan_scope",
+                        "orphan_protected",
+                        "purge_stale",
+                    }:
+                        stage = "Exclusão impedida"
+                    elif (
+                        operation.uncertain_volumes or operation.error_code == "delete_unconfirmed"
+                    ):
+                        stage = "Exclusão com confirmação incerta"
+                if orphan_cleanup:
+                    stage = stage.replace("Exclusão", "Limpeza simulada", 1)
                 parts = [
                     stage + ".",
                     f"{operation.confirmed_volumes} de {operation.total_volumes} volumes confirmados.",
@@ -425,27 +450,40 @@ class VaultWindow(QMainWindow):
                 text = " ".join(parts)
             else:
                 text = "Reservando a exclusão…"
-            text += " Alterações no catálogo e transferências ficam bloqueadas enquanto houver uma reserva."
+            if not controller.purge_blocks_catalog:
+                text += (
+                    " Alterações e transferências de outros itens estão disponíveis."
+                    " Conclua este lote para recuperar o catálogo ou iniciar outra exclusão."
+                )
+            elif not controller.purge_running:
+                text += " Alterações e transferências aguardam a confirmação no catálogo remoto."
             if not controller.purge_available:
                 text += " A exclusão está desabilitada nesta sessão."
+        elif orphan_cleanup and self.route.page == "settings":
+            if operation.state == "done":
+                text = f"Limpeza simulada concluída. {operation.confirmed_volumes} volumes confirmados."
+            elif operation.state == "rejected":
+                text = operation.error_message or "Limpeza simulada impedida."
         elif trash and controller.ready:
             if not controller.purge_available:
                 text = "A exclusão definitiva está desabilitada nesta sessão. A exclusão automática também está desabilitada. Os itens ainda podem ser restaurados."
-            elif operation and operation.state == "done":
+            elif operation and not orphan_cleanup and operation.state == "done":
                 text = "Exclusão concluída."
-            elif operation and operation.state == "rejected":
+            elif operation and not orphan_cleanup and operation.state == "rejected":
                 text = operation.error_message or "O lote foi rejeitado. Revise a seleção."
         self.purge_note.setText(text)
         self.purge_note.setVisible(bool(text))
         self.purge_actions.setVisible(trash)
         self.purge_panel.setVisible(trash or bool(text))
         self.purge_resume.setVisible(pending and not controller.purge_running)
+        self.purge_resume.setText("Retomar limpeza" if orphan_cleanup else "Retomar exclusão")
         self.purge_resume.setEnabled(
             controller.ready
             and controller.purge_available
             and not controller.purge_running
             and operation is not None
             and pending
+            and (not orphan_cleanup or controller.orphan_cleanup_available)
         )
 
     def _purge_changed(self):
@@ -498,6 +536,7 @@ class VaultWindow(QMainWindow):
             dialog.setDefaultButton(QMessageBox.StandardButton.No)
             dialog.setEscapeButton(QMessageBox.StandardButton.No)
             dialog.button(QMessageBox.StandardButton.Yes).setText(scope)
+            dialog.button(QMessageBox.StandardButton.Yes).setProperty("destructive", True)
             dialog.button(QMessageBox.StandardButton.No).setText("Voltar")
         dialog.setTextFormat(Qt.TextFormat.PlainText)
 
@@ -507,6 +546,56 @@ class VaultWindow(QMainWindow):
 
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.finished.connect(confirmed)
+        dialog.open()
+
+    def _show_orphan_plan(self, plan):
+        controller = self.controller
+        if self.route.page != "settings" or not controller.mutations_allowed:
+            return
+        count = len(plan.discardable.volumes)
+        scope = "1 volume descartável" if count == 1 else f"{count} volumes descartáveis"
+        summary = [
+            f"{scope} · {human_bytes(plan.discardable.logical_size)} liberáveis.",
+            f"{human_bytes(plan.recoverable.logical_size)} em volumes recuperáveis preservados.",
+        ]
+        if plan.uncertain.volumes:
+            summary.append(f"{len(plan.uncertain.volumes)} registros incertos serão preservados.")
+        summary.extend(
+            dict.fromkeys(
+                PURGE_BLOCKERS.get(issue.code, "Há registros sem evidência suficiente.")
+                for issue in plan.issues
+            )
+        )
+        available = controller.orphan_cleanup_available
+        if not available:
+            summary.append("A limpeza funciona apenas em simulação com transporte habilitado.")
+        elif controller.purge_pending:
+            summary.append("Conclua a operação pendente antes de iniciar outro lote.")
+        can_start = available and count > 0 and not plan.issues and not controller.purge_pending
+        if can_start:
+            summary.append("Confirme a remoção desses volumes no armazenamento simulado.")
+        buttons = QMessageBox.StandardButton
+        dialog = QMessageBox(
+            QMessageBox.Icon.Warning if can_start else QMessageBox.Icon.Information,
+            "Manutenção do armazenamento",
+            "\n\n".join(summary),
+            (buttons.Yes | buttons.No) if can_start else buttons.Ok,
+            self,
+        )
+        if can_start:
+            dialog.setDefaultButton(buttons.No)
+            dialog.setEscapeButton(buttons.No)
+            dialog.button(buttons.Yes).setText("Executar limpeza simulada")
+            dialog.button(buttons.Yes).setProperty("destructive", True)
+            dialog.button(buttons.No).setText("Voltar")
+
+            def confirmed(result):
+                if result == buttons.Yes:
+                    controller.start_orphan_cleanup(plan)
+
+            dialog.finished.connect(confirmed)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.open()
 
     def _files(self):
@@ -611,7 +700,6 @@ class VaultWindow(QMainWindow):
         self.transfer_drawer.command.connect(self._transfer_command)
         self.transfer_drawer.view_all.connect(lambda: self._set_route(Route("transfers")))
         self.details_panel.dismiss.connect(lambda: self.details_button.click())
-        self.settings_page.theme_changed.connect(self._apply_theme)
         self.settings_page.view_changed.connect(self.set_view)
         self.settings_page.queue_mode_changed.connect(self.controller.set_queue_mode)
         self.settings_page.reconnect.connect(self._reconnect)
@@ -622,11 +710,12 @@ class VaultWindow(QMainWindow):
         panel.recover.connect(self._recover_storage)
         panel.resume.connect(self._resume_storage)
         panel.switch.connect(self._switch_storage)
+        panel.maintenance.connect(controller.plan_orphans)
+        controller.orphans_planned.connect(self._show_orphan_plan)
         controller.storage_prompt.connect(self._prompt_storage)
         controller.storage_changed.connect(self._storage_changed)
         controller.profile_opened.connect(self._profile_opened)
         self._storage_changed()
-        QApplication.instance().styleHints().colorSchemeChanged.connect(self._system_theme)
 
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
@@ -660,20 +749,6 @@ class VaultWindow(QMainWindow):
         shortcut.setContext(context)
         shortcut.activated.connect(callback)
         self._shortcuts.append(shortcut)
-
-    def _apply_theme(self, *_):
-        colors = apply_theme(self, self.settings.value("theme", "dark"))
-        self.search_icon.setIcon(icon("search", colors["muted"]))
-        for widget in self.findChildren(QWidget):
-            if not hasattr(widget, "setIcon") or not (glyph := widget.property("glyph")):
-                continue
-            widget.setIcon(
-                icon(glyph, colors["on_accent"] if widget is self.new_button else colors["muted"])
-            )
-
-    def _system_theme(self, *_):
-        if self.settings.value("theme", "dark") == "system":
-            self._apply_theme()
 
     def _set_route(self, route: Route, *, history=True):
         if history and route != self.route:
@@ -873,7 +948,9 @@ class VaultWindow(QMainWindow):
                 crumb.setToolTip(node.name)
                 self.crumb_row.addWidget(crumb)
         elif route.page not in {"drive", "transfers", "settings"}:
-            self.crumb_row.addWidget(label("›", "muted"))
+            separator = label()
+            separator.setPixmap(icon("chevron").pixmap(13, 13))
+            self.crumb_row.addWidget(separator)
             self.crumb_row.addWidget(label(self.title.text(), "muted"))
         self.crumb_row.addStretch()
 
@@ -1012,15 +1089,19 @@ class VaultWindow(QMainWindow):
     def _selection_changed(self, *_):
         nodes = self._selected()
         usable = self.controller.mutations_allowed and not self.controller.command_busy
+        self.settings_page.storage_panel.maintenance_button.setEnabled(usable)
         files = bool(nodes)  # arquivos e pastas podem ser baixados
         trash = self.route.page == "trash"
         visible = bool(nodes)
         for widget in (self.download_button, self.move_button, self.favorite_button):
             widget.setVisible(visible and not trash)
         self.trash_button.setVisible(visible)
+        self.file_actions.setVisible(visible)
         self.purge_button.setVisible(trash and visible)
         self.empty_trash_button.setVisible(trash)
-        purge_allowed = usable and self.controller.purge_available
+        purge_allowed = (
+            usable and self.controller.purge_available and not self.controller.purge_pending
+        )
         self.purge_button.setEnabled(purge_allowed and trash and visible)
         self.empty_trash_button.setEnabled(
             purge_allowed and trash and bool(self._listing and self._listing.nodes)
@@ -1172,6 +1253,18 @@ class VaultWindow(QMainWindow):
             path = QFileDialog.getExistingDirectory(self, "Enviar diretório", str(Path.home()))
             if path:
                 self._dropped((Path(path),))
+
+    def _import_telegram(self):
+        if not self._can_create():
+            return
+        folder = self.route.folder
+
+        def choose(folders):
+            dialog = TelegramImportDialog(self.controller, folders, folder, self)
+            dialog.accepted.connect(lambda: self._set_route(Route("transfers")))
+            dialog.open()
+
+        self.controller.destinations(choose)
 
     def _dropped(self, paths):
         if self._can_create():
@@ -1445,11 +1538,12 @@ class VaultWindow(QMainWindow):
                 "Para renovar a sessão existente, execute no terminal do VaultGram:\n"
                 ".venv/bin/python -m vaultgram.poc.validate login\nDepois use Reconectar."
             )
-        visual = (
-            "ready"
-            if state == "recovery_required"
-            else (state if state in {"ready", "connecting"} else "error")
-        )
+        visual = {
+            "ready": "ready",
+            "connecting": "connecting",
+            "recovery_required": "warning",
+            "flood_wait": "warning",
+        }.get(state, "error")
         self.connection_label.setProperty("connection", visual)
         self.connection_label.style().unpolish(self.connection_label)
         self.connection_label.style().polish(self.connection_label)
@@ -1474,7 +1568,7 @@ class VaultWindow(QMainWindow):
             self._feedback(message, True)
 
     def _command_changed(self, busy):
-        blocked = busy or self.controller.purge_pending
+        blocked = busy or self.controller.purge_blocks_catalog
         self.transfers.set_busy(blocked)
         self.transfer_drawer.set_busy(blocked)
         self._selection_changed()

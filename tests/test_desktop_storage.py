@@ -137,7 +137,8 @@ def test_settings_selects_and_recovers_only_the_chosen_catalog(app, tmp_path, mo
         panel = window.settings_page.storage_panel
         assert "Teste · Canal" in panel.identity.text()
         controller.discover_storage((first.chat_id, second.chat_id))
-        until(app, lambda: controller.ready and panel.candidates.count() == 3)
+        # A descoberta reconstrói dois catálogos SQLite temporários antes de reabrir a sessão.
+        until(app, lambda: controller.ready and panel.candidates.count() == 3, limit=8)
         assert not panel.recover_button.isEnabled()
         index = next(
             index

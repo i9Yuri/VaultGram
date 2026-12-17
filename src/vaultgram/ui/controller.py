@@ -67,6 +67,7 @@ class DesktopController(QObject):
     storage_prompt = Signal(str, object)
     _storage_report = Signal(str)
     purge_planned = Signal(object)
+    orphans_planned = Signal(object)
     closed = Signal()
     _finished = Signal(object, object)
     _connection_report = Signal(str)
@@ -118,6 +119,7 @@ class DesktopController(QObject):
         self._queue_due = False
         self._requires_recovery = False
         self.purge_available = False
+        self.orphan_cleanup_available = False
         self.purge_operation = None
         self.purge_running = False
         self._purge_epoch = 0
@@ -176,6 +178,7 @@ class DesktopController(QObject):
                 return (
                     not pending and self._service.requires_initial_recovery(),
                     self._service.purge_available,
+                    self._service.orphan_cleanup_available,
                     latest,
                     self._service.config.identity,
                 )
@@ -202,6 +205,7 @@ class DesktopController(QObject):
             (
                 self._requires_recovery,
                 self.purge_available,
+                self.orphan_cleanup_available,
                 self.purge_operation,
                 self.active_identity,
             ) = result.result()
@@ -425,7 +429,13 @@ class DesktopController(QObject):
             self.ready
             and not self.storage_busy
             and not self._requires_recovery
-            and not self.purge_pending
+            and not self.purge_blocks_catalog
+        )
+
+    @property
+    def purge_blocks_catalog(self) -> bool:
+        return self.purge_running or (
+            self.purge_operation is not None and self.purge_operation.blocks_catalog
         )
 
     @property
@@ -439,19 +449,30 @@ class DesktopController(QObject):
         if not self.purge_available:
             self.activity.emit("A exclusão definitiva está desabilitada nesta sessão.")
             return
+        if self.purge_pending:
+            self.activity.emit("Retome o lote pendente antes de iniciar outra exclusão.")
+            return
         self._command(lambda: self._service.plan_purge(ids), "", callback=self.purge_planned.emit)
 
     def start_purge(self, plan) -> None:
-        if not self.mutations_allowed or self.command_busy or not self.purge_available:
-            return
-        if not self._begin_purge():
-            return
-
-        self._submit(
-            self._network,
-            lambda: self._service.start_purge(plan, confirm=True),
-            self._purge_reserved,
+        self._start_purge(
+            lambda: self._service.start_purge(plan, confirm=True), self.purge_available
         )
+
+    def plan_orphans(self) -> None:
+        self._command(lambda: self._service.plan_orphans(), "", callback=self.orphans_planned.emit)
+
+    def start_orphan_cleanup(self, plan) -> None:
+        self._start_purge(
+            lambda: self._service.start_orphan_cleanup(plan, confirm=True),
+            self.orphan_cleanup_available,
+        )
+
+    def _start_purge(self, reserve, available: bool) -> None:
+        if not self.mutations_allowed or self.purge_pending or self.command_busy or not available:
+            return
+        if self._begin_purge():
+            self._submit(self._network, reserve, self._purge_reserved)
 
     def _purge_reserved(self, result: Future) -> None:
         if result.exception() is not None or self._closing.is_set():
@@ -491,6 +512,8 @@ class DesktopController(QObject):
     def resume_purge(self) -> None:
         if not self.purge_pending or self.purge_operation is None or not self.purge_available:
             return
+        if self.purge_operation.orphans and not self.orphan_cleanup_available:
+            return
         if self._begin_purge():
             self._execute_purge(self.purge_operation.id)
 
@@ -520,7 +543,11 @@ class DesktopController(QObject):
             if self.purge_operation.error_message:
                 self.error.emit(self.purge_operation.error_code, self.purge_operation.error_message)
             elif self.purge_operation.state == "done":
-                self.activity.emit("Exclusão concluída.")
+                self.activity.emit(
+                    "Limpeza simulada concluída."
+                    if self.purge_operation.orphans
+                    else "Exclusão concluída."
+                )
         self.purge_changed.emit()
         self.catalog_changed.emit()
         self.poll()
@@ -667,6 +694,42 @@ class DesktopController(QObject):
             lambda: self._batch(paths, add), "", mutation=True, callback=self._batch_result
         )
 
+    def _telegram_request(self, operation, callback, *, mutation=False) -> None:
+        if not self.mutations_allowed or self._closing.is_set():
+            callback(None, "O armazenamento está indisponível para importação.")
+            return
+        service = self._service
+        epoch = self._storage_epoch
+
+        def complete(result):
+            if self._closing.is_set() or epoch != self._storage_epoch:
+                callback(None, "O perfil de armazenamento mudou.")
+            elif (exc := result.exception()) is not None:
+                callback(None, self._error(exc)[1])
+            else:
+                callback(result.result(), None)
+                if mutation:
+                    self.poll()
+
+        self._submit(
+            self._local if mutation else self._network, lambda: operation(service), complete
+        )
+
+    def telegram_source(self, address: str, callback) -> None:
+        self._telegram_request(lambda service: service.resolve_import_source(address), callback)
+
+    def telegram_documents(self, chat_id: int, query: str, cursor: int, callback) -> None:
+        self._telegram_request(
+            lambda service: service.import_documents(chat_id, query, cursor), callback
+        )
+
+    def import_telegram(self, chat_id: int, docs, parent_id: str | None, callback) -> None:
+        self._telegram_request(
+            lambda service: service.enqueue_telegram_import(chat_id, docs, parent_id, confirm=True),
+            callback,
+            mutation=True,
+        )
+
     def download(self, destinations: tuple[tuple[str, Path], ...]) -> None:
         self._command(
             lambda: self._batch(destinations, lambda item: self._service.enqueue_download(*item)),
@@ -761,7 +824,9 @@ class DesktopController(QObject):
                 self._blocked_label = False
                 self.session_changed.emit("ready", "Sessão autenticada")
             uploads = {
-                s.id for s in progress.transfers if s.direction == "up" and s.state == "done"
+                s.id
+                for s in progress.transfers
+                if s.direction in {"up", "import"} and s.state == "done"
             }
             if self._done_uploads is not None and uploads != self._done_uploads:
                 self.catalog_changed.emit()
@@ -800,7 +865,8 @@ class DesktopController(QObject):
     def _run_network(self, *, recover=False) -> None:
         if (
             not self.ready
-            or self.purge_pending
+            or self.purge_blocks_catalog
+            or (recover and self.purge_pending)
             or self._network_busy
             or self._closing.is_set()
             or self._blocked > time()

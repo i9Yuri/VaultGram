@@ -10,7 +10,7 @@ from vaultgram.poc.events import build_caption, parse_caption
 
 from .catalog import Catalog
 from .contracts import Config, MessageRef, VaultError
-from .remote import HEX, UUID, validate_manifest
+from .remote import HEX, UUID, valid_copy_caption, validate_file_record, volume_caption
 from .transfers import ACTIVE
 
 
@@ -101,9 +101,7 @@ def _require_storage_identity(db: sqlite3.Connection, config: Config) -> None:
 
 def _node_manifest(node, chat_id: int) -> dict:
     raw = json.loads(node["manifest"])
-    validate_manifest(raw, chat_id)
-    if any(raw[key] != node[key] for key in ("id", "size", "sha256")):
-        raise ValueError
+    validate_file_record(node, raw, chat_id)
     return raw
 
 
@@ -143,6 +141,7 @@ def _publication_protection(db, config, nodes, blockers):
             and HEX.fullmatch(digest)
             and (
                 (cap.get("t") == "manifest" and cap.get("ns") == config.namespace)
+                or valid_copy_caption(caption, cap, config.namespace)
                 or (
                     marker == "flight"
                     and type(cap.get("i")) is int
@@ -165,6 +164,7 @@ def _volume_plan(db, config, nodes, selected, blockers):
     manifests = defaultdict(dict)
     checkpoints = defaultdict(dict)
     targets = set()
+    imported = set()
     for node_id, node in nodes.items():
         if node["kind"] != "file":
             continue
@@ -177,14 +177,17 @@ def _volume_plan(db, config, nodes, selected, blockers):
             continue
         for vol in raw["volumes"]:
             message_id = vol["msg"]
+            if node_id in selected:
+                targets.add(message_id)
+            if "import_key" in raw:
+                imported.add(message_id)
+                continue
             ref = MessageRef(config.chat_id, message_id, vol["uid"])
-            caption = build_caption(node_id, vol["i"], len(raw["volumes"]), vol["sha256"])
+            caption = volume_caption(raw, vol["i"])
             manifests[message_id][node_id] = (
                 vol["i"],
                 PurgeVolume(ref, caption, vol["size"], vol["sha256"]),
             )
-            if node_id in selected:
-                targets.add(message_id)
 
     for row in db.execute("SELECT * FROM volume"):
         owner = row["node_id"]
@@ -220,7 +223,7 @@ def _volume_plan(db, config, nodes, selected, blockers):
         if len(identities) != 1:
             blockers.add(PurgeBlocker("reference_conflict", message_id=message_id))
             continue
-        if message_id in protected:
+        if message_id in protected or message_id in imported:
             blockers.add(PurgeBlocker("recovery_metadata", message_id=message_id))
             continue
         if owners - selected:

@@ -411,6 +411,101 @@ def test_file_control_requests_are_denied_outside_active_operation():
             policy.check(request)
 
 
+def test_tdlib_history_and_same_file_wait_do_not_interrupt_other_downloads(tmp_path, monkeypatch):
+    import json
+    from queue import Empty, Queue
+
+    from test_core_tdlib import CAPTION, CHAT, message
+    from vaultgram.core.contracts import MessageRef, TransferControl
+    from vaultgram.poc.tdlib_poc import Td
+    from vaultgram.transport import tdlib
+
+    cache = tmp_path / "tdlib_files"
+    cache.mkdir()
+    for fid in (5, 6):
+        (cache / str(fid)).write_bytes(bytes((fid,)) * 3)
+    monkeypatch.setattr(tdlib, "DATA_DIR", tmp_path)
+    first_started, second_lookup, cancel = (threading.Event() for _ in range(3))
+    cancels, overlap = [], []
+
+    class Backend:
+        def __init__(self):
+            self.responses = Queue()
+
+        def td_create_client_id(self):
+            return 1
+
+        def td_execute(self, _):
+            return None
+
+        def td_send(self, _cid, raw):
+            request = json.loads(raw)
+            kind = request["@type"]
+            result = {"@type": "ok"}
+            if kind == "getMessage":
+                mid = request["message_id"]
+                result = message(mid)
+                result["content"]["document"]["document"]["id"] = 5 if mid != 101 else 6
+                if mid == 102:
+                    second_lookup.set()
+            elif kind == "getChatHistory":
+                result = {"@type": "messages", "messages": []}
+            elif kind == "downloadFile":
+                fid = request["file_id"]
+                if fid == 5 and not first_started.is_set():
+                    first_started.set()
+                    return
+                if fid == 5 and not cancels:
+                    overlap.append(fid)
+                result = {
+                    "@type": "file",
+                    "id": fid,
+                    "local": {"is_downloading_completed": True, "path": str(cache / str(fid))},
+                }
+            elif kind == "cancelDownloadFile":
+                cancels.append(request["file_id"])
+            self.responses.put(json.dumps({**result, "@extra": request["@extra"]}).encode())
+
+        def td_receive(self, timeout):
+            try:
+                return self.responses.get(timeout=timeout)
+            except Empty:
+                return None
+
+    td = Td(backend=Backend(), policy=tdlib.VaultTestPolicy(CHAT))
+    td.retain_file_events = False
+    adapter = tdlib.TdlibTransport(td, CHAT)
+
+    def check_first():
+        if cancel.is_set():
+            raise VaultError("cancelled", "Cancelado.")
+
+    def download(mid, check=lambda: None):
+        out = tmp_path / str(mid)
+        adapter.download(
+            MessageRef(CHAT, mid, "unique"), CAPTION, out, TransferControl(lambda *_: None, check)
+        )
+        return out.read_bytes()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(download, 100, check_first)
+        try:
+            assert first_started.wait(2)
+            second = pool.submit(download, 102)
+            assert second_lookup.wait(2)
+            assert list(adapter.documents()) == []
+            independent = pool.submit(download, 101)
+            assert independent.result(timeout=3) == bytes((6,)) * 3
+        finally:
+            cancel.set()
+        with pytest.raises(VaultError) as exc:
+            first.result(timeout=3)
+        assert exc.value.code == "cancelled"
+        assert second.result(timeout=3) == bytes((5,)) * 3
+    assert cancels == [5]
+    assert overlap == []
+
+
 def test_interrupted_publication_is_reconciled_without_resending_or_blocking_queue(tmp_path):
     class Crash(BaseException):
         pass

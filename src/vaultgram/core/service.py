@@ -15,6 +15,9 @@ from .contracts import (
     Config,
     MessageRef,
     QueueProgress,
+    TelegramDocument,
+    TelegramPage,
+    TelegramSource,
     TransferStatus,
     Transport,
     VaultError,
@@ -24,6 +27,7 @@ from .purge import PurgePlan, plan_purge
 from .purge_execution import PurgeExecution, PurgeStatus
 from .remote import RemoteStore
 from .retention import TrashRetention, plan_retention, trash_retention
+from .telegram_import import import_transport, source_chat
 from .transfers import Transfers
 
 
@@ -85,7 +89,8 @@ class VaultService:
             if not row["manifest"]:
                 return None, False
             verified = db.execute(
-                "SELECT 1 FROM transfer WHERE node_id=? AND direction='down' AND state='done' LIMIT 1",
+                "SELECT 1 FROM transfer WHERE node_id=? AND direction='down' AND state='done' "
+                "AND verified_sha256 IS NOT 0 LIMIT 1",
                 (node_id,),
             ).fetchone()
             return len(json.loads(row["manifest"])["volumes"]), verified is not None
@@ -129,6 +134,18 @@ class VaultService:
     def plan_orphans(self) -> OrphanPlan:
         with self._catalog.transaction() as db:
             return plan_orphans(db, self.config)
+
+    @property
+    def orphan_cleanup_available(self) -> bool:
+        try:
+            self._purge.orphan_transport()
+        except VaultError:
+            return False
+        return True
+
+    def start_orphan_cleanup(self, preview: OrphanPlan, *, confirm: bool = False) -> PurgeStatus:
+        with self._purge_operation():
+            return self._purge.reserve_orphans(preview, confirm=confirm)
 
     def plan_purge(self, node_ids: Sequence[str] | None = None) -> PurgePlan:
         with self._catalog.transaction() as db:
@@ -188,6 +205,29 @@ class VaultService:
     def enqueue_download(self, node_id: str, dest: Path) -> int:
         return self._transfers.enqueue_download(node_id, dest)
 
+    def resolve_import_source(self, address: str) -> TelegramSource:
+        with self._normal_remote_operation():
+            return self._remote.call(import_transport(self._remote).resolve_import_source, address)
+
+    def import_documents(self, chat_id: int, query: str = "", cursor: int = 0) -> TelegramPage:
+        with self._normal_remote_operation():
+            return self._remote.call(
+                import_transport(self._remote).import_documents, source_chat(chat_id), query, cursor
+            )
+
+    def enqueue_telegram_import(
+        self,
+        chat_id: int,
+        documents: Sequence[TelegramDocument],
+        parent_id: str | None = None,
+        *,
+        confirm: bool = False,
+    ) -> list[int]:
+        if confirm is not True:
+            raise VaultError("confirmation_required", "A importação exige confirmação explícita.")
+        import_transport(self._remote)
+        return self._transfers.enqueue_telegram_import(chat_id, documents, parent_id)
+
     def enqueue_tree_download(self, node_ids: list[str], dest_dir: Path) -> list[int]:
         """Baixa arquivos e pastas (recursivamente) para `dest_dir`, preservando a hierarquia."""
         return self._transfers.enqueue_tree_download(node_ids, dest_dir)
@@ -220,12 +260,17 @@ class VaultService:
         return self._transfers.queue_mode()
 
     @contextmanager
-    def _normal_remote_operation(self):
+    def _normal_remote_operation(self, *, recovering: bool = False):
+        require = (
+            self._catalog.require_purge_idle
+            if recovering
+            else self._catalog.require_purge_tombstone
+        )
         with self._catalog.transaction() as db:
-            self._catalog.require_purge_idle(db)
+            require(db)
         with self._service_lock:
             with self._catalog.transaction() as db:
-                self._catalog.require_purge_idle(db)
+                require(db)
             yield
 
     def run_ready(self, stop_requested: Callable[[], bool] | None = None) -> list[TransferStatus]:
@@ -241,14 +286,21 @@ class VaultService:
                 self._remote.sync()
             return result
 
-    def _recover(self) -> int:
-        restored = self._remote.recover()
+    def _recover(self, *, max_sequence: int | None = None) -> int:
+        restored = self._remote.recover(max_sequence=max_sequence)
         self._checked = True
         return restored
 
     def _ensure_reconciled(self) -> None:
         if not self._checked:
-            self._recover()
+            with self._catalog.transaction() as db:
+                # Durante uma exclusão, concilie recibos sem importar referências de outro escritor.
+                limit = (
+                    db.execute("SELECT COALESCE(MAX(seq),0) FROM journal").fetchone()[0]
+                    if self._catalog.purge_pending(db)
+                    else None
+                )
+            self._recover(max_sequence=limit)
 
     def requires_initial_recovery(self) -> bool:
         """Detecta dados remotos em um banco novo sem aplicar revisões."""
@@ -272,5 +324,5 @@ class VaultService:
             return self._remote.snapshot()
 
     def recover(self) -> int:
-        with self._normal_remote_operation():
+        with self._normal_remote_operation(recovering=True):
             return self._recover()

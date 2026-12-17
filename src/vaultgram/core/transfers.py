@@ -11,16 +11,19 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Condition, Lock, RLock
 
 from vaultgram.poc.events import build_caption, parse_caption
-from vaultgram.poc.volumes import CHUNK, Volume, build_manifest, sha256_file
+from vaultgram.poc.volumes import CHUNK, Volume, build_manifest
 
+from . import download_dest as destination
+from . import telegram_import
 from .catalog import Catalog, encode, name_key
 from .contracts import MessageRef, QueueProgress, TransferControl, TransferStatus, VaultError
 from .fsmeta import restore_mtime, source_times
-from .remote import RemoteStore, ignore_progress, validate_manifest
+from .remote import RemoteStore, copy_caption, ignore_progress, validate_manifest, volume_caption
 
 ACTIVE = ("queued", "running", "paused", "retry")
 STOPPING = {"paused": "pausing", "cancelled": "cancelling"}
@@ -33,14 +36,14 @@ PRIORITY_FAST = 24
 PRIORITY_MANUAL = 28
 TRANSFER_ROWS = (
     "SELECT t.*,n.size,n.manifest,n.parent_id,n.name,n.mime,n.created_at,"
-    "n.source_created_at,n.source_modified_at "
+    "n.source_created_at,n.source_modified_at,n.sha256 AS node_sha256,n.integrity AS node_integrity "
     "FROM transfer t JOIN node n ON n.id=t.node_id"
 )
 
 
 def signature(st: os.stat_result) -> str:
     # `st_dev` não é estável entre reinícios (subvolumes btrfs, USB) e `st_ctime` muda com
-    # chmod, links e xattrs. O conteúdo já enviado é protegido pelo SHA-256 de cada volume.
+    # chmod, links e xattrs. A impressão digital do conteúdo é persistida separadamente.
     return encode([st.st_ino, st.st_size, st.st_mtime_ns])
 
 
@@ -106,8 +109,8 @@ class Transfers:
             ]
         for row in interrupted:
             try:
-                self._partial(row).unlink(missing_ok=True)
-            except OSError:
+                self._remove_download_stage(row)
+            except (OSError, VaultError):
                 # Falha de limpeza não altera o estado confirmado do download.
                 pass
 
@@ -183,6 +186,13 @@ class Transfers:
         self._wake_queue()
         return tid
 
+    def enqueue_telegram_import(self, chat_id: int, documents, parent_id: str | None) -> list[int]:
+        jobs = telegram_import.enqueue(self.catalog, chat_id, documents, parent_id)
+        for tid in jobs:
+            self._emit(tid)
+        self._wake_queue()
+        return jobs
+
     def _enqueue_upload(self, db, path: Path, parent_id: str | None, name: str | None) -> int:
         st = source_info(path)
         mime = mimetypes.guess_type(str(path))[0]
@@ -227,73 +237,87 @@ class Transfers:
         return root, transfers
 
     def enqueue_download(self, node_id: str, dest: Path) -> int:
-        if dest.exists() or dest.is_symlink():
-            raise VaultError("destination_exists", "Destino já existe.")
+        dest = destination.absolute(dest)
         try:
-            with self.catalog.mutation() as db:
+            with (
+                destination.directory(dest.parent.parts[1:]) as parent,
+                self.catalog.mutation() as db,
+            ):
+                destination.absent(parent, dest.name)
                 node = self.catalog.require(db, node_id, visible=True)
                 if node["kind"] != "file":
                     raise VaultError("invalid_source", "Selecione um arquivo para baixar.")
-                tid = self._insert_download(db, node, dest.resolve(), None)
+                destination.verify_path(dest.parent, parent)
+                tid = self._insert_download(db, node, dest, None, parent)
         except sqlite3.IntegrityError:
             raise VaultError("destination_busy", "Destino já está na fila.") from None
         self._wake_queue()
         return tid
 
     @staticmethod
-    def _insert_download(db, node, dest: Path, root: Path | None) -> int:
+    def _insert_download(db, node, dest: Path, root: Path | None, parent: int) -> int:
         return db.execute(
-            "INSERT INTO transfer(node_id,direction,state,path,volume_size,dest_root) "
-            "VALUES(?,'down','queued',?,?,?)",
+            "INSERT INTO transfer(node_id,direction,state,path,volume_size,dest_root,dest_identity) "
+            "VALUES(?,'down','queued',?,?,?,?)",
             (
                 node["id"],
                 str(dest),
                 json.loads(node["manifest"])["volume_size"],
                 None if root is None else str(root),
+                encode(destination.identity(parent)),
             ),
         ).lastrowid
 
     def enqueue_tree_download(self, node_ids: Sequence[str], dest_dir: Path) -> list[int]:
-        """Enfileira arquivos e pastas sob `dest_dir`, reproduzindo a hierarquia.
-
-        Tudo ou nada: qualquer conflito aborta antes de criar diretórios ou transferências.
-        Pastas já existentes no destino são reaproveitadas; arquivos existentes nunca.
-        """
+        root = destination.absolute(dest_dir)
         try:
-            root = dest_dir.resolve(strict=True)
-        except (OSError, RuntimeError):
-            raise VaultError(
-                "invalid_destination", "O destino precisa ser um diretório existente."
-            ) from None
-        if not root.is_dir():
-            raise VaultError("invalid_destination", "O destino precisa ser um diretório.")
-        try:
-            with self.catalog.mutation() as db:
+            with (
+                destination.directory(root.parts[1:], missing=True) as anchor,
+                self.catalog.mutation() as db,
+            ):
+                if anchor is None:
+                    raise VaultError(
+                        "invalid_destination", "Escolha uma pasta de destino existente."
+                    )
                 folders, files = self._plan_tree(db, node_ids)
                 planned = {*(path for path in folders), *(path for path, _ in files)}
                 if len(planned) != len(folders) + len(files):
                     raise VaultError(
                         "destination_conflict", "Há itens com o mesmo caminho de destino."
                     )
+                parents = {(): destination.identity(anchor)}
                 for path in folders:
-                    self._check_destination(root, path, is_dir=True)
+                    with destination.directory(path, root=anchor, missing=True) as fd:
+                        parents[path] = None if fd is None else destination.identity(fd)
                 for path, _ in files:
-                    self._check_destination(root, path, is_dir=False)
-                for path in folders:  # pais antes dos filhos (ordem do plano)
-                    target_dir = root.joinpath(*path)
-                    if not target_dir.is_relative_to(root):
-                        raise VaultError(
-                            "unsafe_destination", "O destino saiu do diretório escolhido."
-                        )
-                    target_dir.mkdir(exist_ok=True)
+                    with destination.directory(path[:-1], root=anchor, missing=True) as fd:
+                        if fd is not None:
+                            destination.absent(fd, path[-1])
+                for path in folders:
+                    with destination.directory(path[:-1], root=anchor) as parent:
+                        destination.verify_path(root.joinpath(*path[:-1]), parent)
+                        if destination.identity(parent) != parents[path[:-1]]:
+                            raise destination.changed()
+                        if parents[path] is None:
+                            try:
+                                os.mkdir(path[-1], dir_fd=parent)
+                            except FileExistsError:
+                                raise destination.changed() from None
+                        with destination.directory(path[-1:], root=parent) as fd:
+                            seen = destination.identity(fd)
+                            if parents[path] is not None and seen != parents[path]:
+                                raise destination.changed()
+                            parents[path] = seen
                 ids = []
                 for path, node in files:
-                    dest = root.joinpath(*path)
-                    if not dest.is_relative_to(root):
-                        raise VaultError(
-                            "unsafe_destination", "O destino saiu do diretório escolhido."
-                        )
-                    ids.append(self._insert_download(db, node, dest, root))
+                    with destination.directory(path[:-1], root=anchor) as parent:
+                        dest = root.joinpath(*path)
+                        destination.verify_path(dest.parent, parent)
+                        if destination.identity(parent) != parents[path[:-1]]:
+                            raise destination.changed()
+                        destination.absent(parent, dest.name)
+                        ids.append(self._insert_download(db, node, dest, root, parent))
+                destination.verify_path(root, anchor)
         except sqlite3.IntegrityError:
             raise VaultError("destination_busy", "Destino já está na fila.") from None
         if ids:
@@ -339,24 +363,6 @@ class Transfers:
         return folders, files
 
     @staticmethod
-    def _check_destination(root: Path, parts: tuple[str, ...], *, is_dir: bool) -> None:
-        """Nenhum componente existente pode ser link simbólico; arquivos nunca são sobrescritos."""
-        current = root
-        for index, part in enumerate(parts):
-            current = current / part
-            try:
-                info = os.lstat(current)
-            except FileNotFoundError:
-                return  # o resto não existe: será criado por nós
-            last = index == len(parts) - 1
-            if stat.S_ISLNK(info.st_mode):
-                raise VaultError("unsafe_destination", "O destino contém um link simbólico.")
-            if not stat.S_ISDIR(info.st_mode):
-                raise VaultError("destination_exists", "Já existe um arquivo no destino.")
-            if last and not is_dir:
-                raise VaultError("destination_exists", "Já existe uma pasta com esse nome.")
-
-    @staticmethod
     def _select(db, tid: int):
         row = db.execute(TRANSFER_ROWS + " WHERE t.id=?", (tid,)).fetchone()
         if row is None:
@@ -400,7 +406,7 @@ class Transfers:
         return TransferStatus(
             row["id"],
             row["node_id"],
-            row["direction"],
+            "import" if row["telegram_import"] is not None else row["direction"],
             state,
             done,
             row["size"],
@@ -411,7 +417,7 @@ class Transfers:
             row["retry_at"],
             row["name"],
             row["checkpoint"],
-            (row["size"] + row["volume_size"] - 1) // row["volume_size"],
+            self._volume_count(row),
             stage,
             stage_detail,
             determinate,
@@ -419,6 +425,18 @@ class Transfers:
             row["priority"],
             row["id"] in self._auto_resumed,
         )
+
+    @staticmethod
+    def _volume_count(row) -> int:
+        if state := telegram_import.state_for(row):
+            if "count" in state:
+                return state["count"]
+            if "volumes" in state:
+                return len(state["volumes"])
+            return int(state["kind"] == "document")
+        if row["node_integrity"] in {"unknown", "recorded"}:
+            return 1
+        return (row["size"] + row["volume_size"] - 1) // row["volume_size"]
 
     def status(self, tid: int) -> TransferStatus:
         with self.catalog.transaction() as db:
@@ -563,7 +581,12 @@ class Transfers:
 
     def _clean_cancelled(self, row) -> None:
         if row["direction"] == "down":
-            self._partial(row).unlink(missing_ok=True)
+            with self.catalog.transaction() as db:
+                row = self._select(db, row["id"])
+            try:
+                self._remove_download_stage(row)
+            except (OSError, VaultError):
+                pass
         else:
             with self.catalog.transaction() as db:
                 self._trash_cancelled_upload(db, row["node_id"])
@@ -864,7 +887,10 @@ class Transfers:
             if row["direction"] == "up":
                 self._reconcile_publications(row)
                 self._stop(tid)
-                self._upload(row)
+                if row["telegram_import"] is not None:
+                    self._import(row)
+                else:
+                    self._upload(row)
             else:
                 self._download(row)
         except VaultError as exc:
@@ -928,10 +954,29 @@ class Transfers:
             ]
         for caption in captions:
             self._set_stage(tid, "reconciling", "Aguardando confirmação do Telegram", False)
+            meta = parse_caption(caption)
+            if meta.get("t") == "copy" and row["telegram_import"] is not None:
+                state = telegram_import.state_for(row)
+                self.remote.copy(
+                    telegram_import.import_transport(self.remote),
+                    state["volumes"][meta["i"]],
+                    caption,
+                    ignore_progress,
+                    reconcile=True,
+                )
+                continue
             doc = self.remote.find(caption, ignore_progress)
             if doc is None:
                 continue
-            meta = parse_caption(caption)
+            if "i" not in meta:
+                if row["upload_manifest"] is None:
+                    ref = self.remote.check(doc, caption, doc.size)
+                else:
+                    raw = row["upload_manifest"].encode()
+                    expected = self.remote.caption(
+                        "manifest", node_id, hashlib.sha256(raw).hexdigest()
+                    )
+                    ref = self.remote.check(doc, expected, len(raw))
             with self.catalog.transaction() as db:
                 if "i" in meta:
                     index = meta["i"]
@@ -948,18 +993,145 @@ class Transfers:
                         (index + 1, index * row["volume_size"] + volume["size"], tid),
                     )
                 else:
-                    ref = self.remote.check(doc, caption, doc.size)
                     db.execute(
                         "UPDATE meta SET value=? WHERE key=?",
                         (encode(vars(ref)), "send:" + caption),
                     )
                 db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
 
+    def _import(self, row) -> None:
+        tid, node_id = row["id"], row["node_id"]
+        if row["upload_manifest"] is not None:
+            self._publish_upload(row, json.loads(row["upload_manifest"]))
+            return
+        state = telegram_import.state_for(row)
+        transport = telegram_import.import_transport(self.remote)
+        if "volumes" not in state:
+            self._set_stage(tid, "reading_manifest", "Preparando documentos do Telegram")
+            state = telegram_import.prepare(self.remote, row, state)
+        with self.catalog.transaction() as db:
+            row = self._select(db, tid)
+        copied_volumes = []
+        done = 0
+        for index, volume in enumerate(state["volumes"]):
+            self._yield_if_preempted(tid)
+            caption = copy_caption(self.config.namespace, node_id, index, state["key"])
+            self._set_stage(
+                tid,
+                "copying",
+                f"Copiando documento {index + 1} de {len(state['volumes'])} no Telegram",
+            )
+            ref = self.remote.copy(
+                transport,
+                volume,
+                caption,
+                self._control(tid, done, volume["size"], self._td_priority(row)),
+            )
+            copied_volumes.append(
+                {
+                    "i": index,
+                    "size": volume["size"],
+                    "sha256": volume["sha256"],
+                    "chat": ref.chat_id,
+                    "msg": ref.message_id,
+                    "uid": ref.unique_id,
+                }
+            )
+            done += volume["size"]
+            with self.catalog.transaction() as db:
+                db.execute(
+                    "UPDATE transfer SET checkpoint=?,bytes_done=?,defer_count=0 WHERE id=?",
+                    (index + 1, done, tid),
+                )
+        manifest = state["manifest"] | {"volumes": copied_volumes}
+        with self.catalog.transaction() as db:
+            db.execute("UPDATE transfer SET upload_manifest=? WHERE id=?", (encode(manifest), tid))
+        self._publish_upload(row, manifest)
+
+    def _read_upload_volume(self, src, size: int, tid: int, *, digest=None, out=None) -> str:
+        volume = hashlib.sha256()
+        while size:
+            self._stop(tid)
+            chunk = src.read(min(size, CHUNK))
+            if not chunk:
+                raise VaultError("source_changed", "Origem foi truncada.")
+            volume.update(chunk)
+            if digest is not None:
+                digest.update(chunk)
+            if out is not None:
+                out.write(chunk)
+            size -= len(chunk)
+        return volume.hexdigest()
+
+    @staticmethod
+    def _check_upload_stat(src, row, ctime: int) -> None:
+        st = os.fstat(src.fileno())
+        if st.st_ctime_ns != ctime or not same_source(st, row["source_signature"]):
+            raise VaultError("source_changed", "Origem alterada durante a leitura.")
+
+    def _upload_fingerprint(self, src, row, ctime: int, first_volume: Path):
+        tid, size, limit = row["id"], row["size"], row["volume_size"]
+        count = (size + limit - 1) // limit
+        stored = row["upload_fingerprint"]
+        if stored is not None:
+            saved_ctime, digest, expected = json.loads(stored)
+            if len(expected) != count:
+                raise VaultError("integrity", "Impressão digital do upload inválida.")
+            if saved_ctime == ctime:
+                return digest, expected, False
+        else:
+            with self.catalog.transaction() as db:
+                previous = db.execute(
+                    "SELECT idx,sha256 FROM volume WHERE node_id=? ORDER BY idx",
+                    (row["node_id"],),
+                ).fetchall()
+            if previous and (
+                len(previous) != count
+                or any(volume["idx"] != index for index, volume in enumerate(previous))
+            ):
+                raise VaultError(
+                    "source_unverified", "Este envio antigo não tem prova do conteúdo integral."
+                )
+            expected = [volume["sha256"] for volume in previous]
+
+        total = hashlib.sha256() if stored is None else None
+        hashes = []
+        for index in range(count):
+            self._yield_if_preempted(tid)
+            length = min(limit, size - index * limit)
+            if index == 0 and stored is None:
+                with first_volume.open("wb") as out:
+                    sha = self._read_upload_volume(src, length, tid, digest=total, out=out)
+            else:
+                sha = self._read_upload_volume(src, length, tid, digest=total)
+            if expected and sha != expected[index]:
+                raise VaultError("source_changed", f"Volume de origem {index + 1} foi modificado.")
+            if total is not None:
+                hashes.append(sha)
+            self._check_upload_stat(src, row, ctime)
+        if src.read(1):
+            raise VaultError("source_changed", "Origem cresceu durante a leitura.")
+        self._check_upload_stat(src, row, ctime)
+        src.seek(0)
+        if total is not None:
+            digest = total.hexdigest()
+        else:
+            hashes = expected
+        with self.catalog.transaction() as db:
+            db.execute(
+                "UPDATE transfer SET upload_fingerprint=? WHERE id=?",
+                (encode([ctime, digest, hashes]), tid),
+            )
+        return digest, hashes, stored is None and count > 0
+
     def _upload(self, row) -> None:
+        if row["upload_manifest"] is not None:
+            self._publish_upload(row, json.loads(row["upload_manifest"]))
+            return
+
         tid, node_id, limit = row["id"], row["node_id"], row["volume_size"]
         total_size = row["size"]
         count = (total_size + limit - 1) // limit
-        digest = hashlib.sha256()
         volumes = []
         refs = []
         path = Path(row["path"])
@@ -972,16 +1144,25 @@ class Transfers:
             first = os.fstat(src.fileno())
             if not stat.S_ISREG(first.st_mode) or not same_source(first, row["source_signature"]):
                 raise VaultError("source_changed", "Origem alterada após o enfileiramento.")
+            ctime = first.st_ctime_ns
+            digest, expected, staged_first = self._upload_fingerprint(
+                src, row, ctime, Path(work) / "000000.vol"
+            )
             for index in range(count):
                 self._stop(tid)
+                self._check_upload_stat(src, row, ctime)
                 size = min(limit, total_size - index * limit)
                 with self.catalog.transaction() as db:
                     previous = db.execute(
                         "SELECT * FROM volume WHERE node_id=? AND idx=?", (node_id, index)
                     ).fetchone()
                 partial = Path(work) / f"{index:06d}.vol"
-                vol_hash = hashlib.sha256()
+                sha = expected[index]
                 confirmed = previous is not None and previous["ref"] is not None
+                if previous is not None and (size, sha) != (previous["size"], previous["sha256"]):
+                    raise VaultError(
+                        "source_changed", "Volume de origem diverge da tentativa anterior."
+                    )
                 if not confirmed:
                     self._yield_if_preempted(tid)
                     self._set_stage(
@@ -990,25 +1171,15 @@ class Transfers:
                         f"Preparando volume {index + 1} de {count} (SHA-256)",
                         False,
                     )
-                with open(os.devnull if confirmed else partial, "wb") as out:
-                    remaining = size
-                    while remaining:
-                        chunk = src.read(min(remaining, CHUNK))
-                        if not chunk:
-                            raise VaultError("source_changed", "Origem foi truncada.")
-                        vol_hash.update(chunk)
-                        digest.update(chunk)
-                        if not confirmed:
-                            out.write(chunk)
-                        remaining -= len(chunk)
-                        self._stop(tid)
-                if not same_source(os.fstat(src.fileno()), row["source_signature"]):
-                    raise VaultError("source_changed", "Origem alterada durante a leitura.")
-                sha = vol_hash.hexdigest()
-                if previous is not None and (size, sha) != (previous["size"], previous["sha256"]):
-                    raise VaultError(
-                        "source_changed", "Volume de origem diverge da tentativa anterior."
-                    )
+                if confirmed or (index == 0 and staged_first):
+                    src.seek(size, os.SEEK_CUR)
+                else:
+                    with partial.open("wb") as out:
+                        if self._read_upload_volume(src, size, tid, out=out) != sha:
+                            raise VaultError(
+                                "source_changed", f"Volume de origem {index + 1} foi modificado."
+                            )
+                self._check_upload_stat(src, row, ctime)
                 caption = build_caption(node_id, index, count, sha)
                 base = index * limit
                 if confirmed:
@@ -1060,14 +1231,10 @@ class Transfers:
                         )
                 volumes.append(Volume(index, size, sha))
                 refs.append({"chat": ref.chat_id, "msg": ref.message_id, "uid": ref.unique_id})
-            if src.read(1) or not same_source(os.fstat(src.fileno()), row["source_signature"]):
-                raise VaultError("source_changed", "Origem alterada durante o upload.")
+            self._check_upload_stat(src, row, ctime)
         self._stop(tid)
-        self._set_stage(tid, "publishing_manifest", "Publicando manifesto", False)
         manifest = json.loads(
-            build_manifest(
-                node_id, row["name"], total_size, digest.hexdigest(), limit, volumes, refs
-            )
+            build_manifest(node_id, row["name"], total_size, digest, limit, volumes, refs)
         )
         manifest.update(
             parent=row["parent_id"],
@@ -1076,7 +1243,17 @@ class Transfers:
             src_created_ns=row["source_created_at"],
             src_modified_ns=row["source_modified_at"],
         )
+        with self.catalog.transaction() as db:
+            db.execute("UPDATE transfer SET upload_manifest=? WHERE id=?", (encode(manifest), tid))
+        self._publish_upload(row, manifest)
+
+    def _publish_upload(self, row, manifest: dict) -> None:
+        tid, node_id = row["id"], row["node_id"]
         validate_manifest(manifest, self.config.chat_id)
+        if (manifest["id"], manifest["size"]) != (node_id, row["size"]):
+            raise VaultError("integrity", "Manifesto local pertence a outro upload.")
+        self._stop(tid)
+        self._set_stage(tid, "publishing_manifest", "Publicando manifesto", False)
         self.remote.publish(
             "manifest",
             node_id,
@@ -1089,42 +1266,35 @@ class Transfers:
         with self.catalog.transaction() as db:
             self._finish(db, tid)
             db.execute(
-                "UPDATE node SET state='ready',sha256=?,manifest=?,modified_at=? WHERE id=?",
-                (digest.hexdigest(), encode(manifest), time.time_ns(), node_id),
+                "UPDATE transfer SET upload_manifest=NULL,upload_fingerprint=NULL,telegram_import=? WHERE id=?",
+                (
+                    encode({"key": manifest["import_key"], "count": len(manifest["volumes"])})
+                    if row["telegram_import"]
+                    else None,
+                    tid,
+                ),
             )
-            self.catalog.record(db, "upload", [node_id])
-
-    @staticmethod
-    def _check_contained(row) -> None:
-        """Downloads de pasta: o caminho intermediário e o pai real permanecem na raiz escolhida."""
-        if row["dest_root"] is None:
-            return
-        root = Path(row["dest_root"])
-        dest = Path(row["path"])
-        try:
-            rel = dest.relative_to(root)
-        except ValueError:
-            raise VaultError(
-                "unsafe_destination", "O destino saiu do diretório escolhido."
-            ) from None
-        if not rel.parts:
-            raise VaultError("unsafe_destination", "O destino saiu do diretório escolhido.")
-        current = root
-        for part in rel.parts[:-1]:
-            current = current / part
-            try:
-                info = os.lstat(current)
-            except OSError:
-                raise VaultError(
-                    "unsafe_destination", "Diretório de destino ausente ou inválido."
-                ) from None
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                raise VaultError(
-                    "unsafe_destination", "O destino contém link simbólico ou não é diretório."
+            db.execute(
+                "UPDATE node SET state='ready',sha256=?,manifest=?,modified_at=?,integrity=? WHERE id=?",
+                (
+                    manifest["sha256"],
+                    encode(manifest),
+                    time.time_ns(),
+                    ("unknown" if manifest["sha256"] is None else "known")
+                    if row["telegram_import"]
+                    else None,
+                    node_id,
+                ),
+            )
+            self.catalog.record(db, "import" if row["telegram_import"] else "upload", [node_id])
+            if row["telegram_import"]:
+                db.executemany(
+                    "DELETE FROM meta WHERE key=?",
+                    (
+                        ("send:" + volume_caption(manifest, index),)
+                        for index in range(len(manifest["volumes"]))
+                    ),
                 )
-        parent = Path(os.path.realpath(dest.parent))
-        if not parent.is_relative_to(os.path.realpath(root)):
-            raise VaultError("unsafe_destination", "O destino saiu do diretório escolhido.")
 
     def _partial(self, row) -> Path:
         dest = Path(row["path"])
@@ -1135,54 +1305,157 @@ class Transfers:
             )
         return dest.with_name(f".vaultgram-{namespace}-{row['node_id']}-{row['id']}.part")
 
+    @contextmanager
+    def _download_parent(self, row):
+        dest = Path(row["path"])
+        if row["dest_root"] is not None and not dest.is_relative_to(row["dest_root"]):
+            raise destination.changed()
+        with destination.directory(dest.parent.parts[1:]) as parent:
+            actual = encode(destination.identity(parent))
+            if row["dest_identity"] is not None and row["dest_identity"] != actual:
+                raise destination.changed()
+            yield parent
+
+    @staticmethod
+    def _stage_name(row) -> tuple[str, str]:
+        return tuple(json.loads(row["download_stage"]))
+
+    def _remove_download_stage(self, row) -> None:
+        if row["download_stage"] is None:
+            return
+        name, expected = self._stage_name(row)
+        with (
+            self._download_parent(row) as parent,
+            destination.directory((name,), root=parent, missing=True) as stage,
+        ):
+            if stage is None or not destination.private_directory(stage):
+                return
+            if encode(destination.identity(stage)) != expected:
+                return
+            if destination.entry(stage, "data") is not None:
+                os.unlink("data", dir_fd=stage)
+            current = destination.entry(parent, name)
+            if current is not None and os.path.samestat(current, os.fstat(stage)):
+                os.rmdir(name, dir_fd=parent)
+
     def _download(self, row) -> None:
         tid = row["id"]
-        self._check_contained(row)
+        dest = Path(row["path"])
+        with self._download_parent(row) as parent:
+            if row["download_stage"] is None:
+                destination.absent(parent, dest.name)
+                name = f"{self._partial(row).name}.{os.urandom(8).hex()}.d"
+                os.mkdir(name, mode=0o700, dir_fd=parent)
+                with destination.directory((name,), root=parent) as stage:
+                    expected = encode(destination.identity(stage))
+                    os.fsync(parent)
+                with self.catalog.transaction() as db:
+                    db.execute(
+                        "UPDATE transfer SET dest_identity=?,download_stage=? WHERE id=?",
+                        (encode(destination.identity(parent)), encode([name, expected]), tid),
+                    )
+                    row = self._select(db, tid)
+            name, expected = self._stage_name(row)
+            with destination.directory((name,), root=parent) as stage:
+                if (
+                    not destination.private_directory(stage)
+                    or encode(destination.identity(stage)) != expected
+                ):
+                    raise destination.changed()
+                self._download_into(row, dest, parent, stage)
+        try:
+            self._remove_download_stage(row)
+        except (OSError, VaultError):
+            # A limpeza pode ser repetida na reabertura.
+            pass
+
+    def _download_into(self, row, dest: Path, parent: int, stage: int) -> None:
+        tid = row["id"]
+        name, _ = self._stage_name(row)
+        destination.verify_child(parent, name, stage)
         if tid not in self._auto_resumed:
             self._set_stage(tid, "reading_manifest", "Consultando manifesto", False)
         manifest = json.loads(row["manifest"])
         validate_manifest(manifest, self.config.chat_id)
-        dest = Path(row["path"])
-        part = self._partial(row)
         volumes = manifest["volumes"]
+        expected_hash = manifest["sha256"] or row["node_sha256"]
+        checkpoint = row["checkpoint"] if volumes and volumes[0]["sha256"] is not None else 0
         total = hashlib.sha256()
-        if dest.is_symlink():
+        existing = destination.entry(parent, dest.name)
+        staged = destination.entry(stage, "data")
+        if existing is not None and (
+            staged is None
+            or not stat.S_ISREG(existing.st_mode)
+            or not os.path.samestat(existing, staged)
+        ):
             raise VaultError("destination_exists", "Destino já existe.")
-        if dest.exists():
-            if not part.is_file() or part.is_symlink() or not os.path.samefile(dest, part):
-                raise VaultError("destination_exists", "Destino já existe.")
-            if dest.stat().st_size != row["size"] or sha256_file(dest) != manifest["sha256"]:
-                raise VaultError(
-                    "integrity", "Destino publicado antes da interrupção está corrompido."
-                )
-            self._publish_download(row, part, dest)
-            return
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        if existing is None:
+            flags |= os.O_RDWR | os.O_CREAT
         with (
             tempfile.TemporaryDirectory(prefix="vaultgram-download-") as work,
-            os.fdopen(os.open(part, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+b") as out,
+            os.fdopen(
+                os.open("data", flags, 0o600, dir_fd=stage), "rb" if existing else "r+b"
+            ) as out,
         ):
+            info = os.fstat(out.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != (2 if existing else 1):
+                raise destination.changed()
+            if staged is None:
+                os.fsync(stage)
+            if existing is not None:
+                if (
+                    info.st_size != row["size"]
+                    or hashlib.file_digest(out, "sha256").hexdigest() != expected_hash
+                ):
+                    raise VaultError(
+                        "integrity", "Destino publicado antes da interrupção está corrompido."
+                    )
+                self._publish_download(row, dest, parent, stage, out, already_linked=True)
+                return
+            if staged is None and checkpoint:
+                # Bancos anteriores mantinham o parcial no próprio diretório. Leia sem alterá-lo.
+                legacy = destination.entry(parent, self._partial(row).name)
+                if legacy is not None and stat.S_ISREG(legacy.st_mode):
+                    with os.fdopen(
+                        os.open(
+                            self._partial(row).name,
+                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            dir_fd=parent,
+                        ),
+                        "rb",
+                    ) as old:
+                        if stat.S_ISREG(os.fstat(old.fileno()).st_mode):
+                            for volume in volumes[:checkpoint]:
+                                if not self._copy_verify(old, out, volume, total, tid):
+                                    break
+                    out.seek(0)
+                    total = hashlib.sha256()
             base, start = 0, 0
-            for volume in volumes[: row["checkpoint"]]:
+            for volume in volumes[:checkpoint]:
                 self._set_stage(
                     tid, "verifying_checkpoint", "Verificando volumes já baixados", False
                 )
-                if not self._copy_verify(out, None, volume, total, tid):
-                    total = hashlib.sha256()
-                    out.seek(0)
-                    out.truncate()
-                    base, start = 0, 0
+                verified = total.copy()
+                if not self._copy_verify(out, None, volume, verified, tid):
+                    out.seek(base)
+                    out.truncate(base)
+                    out.flush()
+                    os.fsync(out.fileno())
                     with self.catalog.transaction() as db:
                         db.execute(
-                            "UPDATE transfer SET checkpoint=0,bytes_done=0 WHERE id=?", (tid,)
+                            "UPDATE transfer SET checkpoint=?,bytes_done=? WHERE id=?",
+                            (start, base, tid),
                         )
                     break
+                total = verified
                 base += volume["size"]
                 start += 1
             out.truncate(base)
             for volume in volumes[start:]:
                 self._yield_if_preempted(tid)
                 idx, size = volume["i"], volume["size"]
-                caption = build_caption(row["node_id"], idx, len(volumes), volume["sha256"])
+                caption = volume_caption(manifest, idx)
                 ref = MessageRef(volume["chat"], volume["msg"], volume["uid"])
                 spool = Path(work) / "volume.bin"
                 self._set_stage(
@@ -1201,9 +1474,15 @@ class Transfers:
                 self._set_stage(
                     tid,
                     "assembling",
-                    f"Reconstituindo e verificando volume {idx + 1} de {len(volumes)}",
+                    (
+                        f"Reconstituindo e verificando volume {idx + 1} de {len(volumes)}"
+                        if expected_hash
+                        else "Calculando o primeiro SHA-256 do documento"
+                    ),
                     False,
                 )
+                destination.verify_path(dest.parent, parent)
+                destination.verify_child(parent, name, stage)
                 with spool.open("rb") as inp:
                     if not self._copy_verify(inp, out, volume, total, tid) or inp.read(1):
                         raise VaultError("integrity", f"Volume {idx} corrompido.")
@@ -1217,36 +1496,61 @@ class Transfers:
                         (idx + 1, base, tid),
                     )
             self._set_stage(tid, "verifying_sha256", "Verificando integridade SHA-256", False)
-            if base != row["size"] or total.hexdigest() != manifest["sha256"]:
+            digest = total.hexdigest()
+            if base != row["size"] or (expected_hash is not None and digest != expected_hash):
                 raise VaultError("integrity", "Hash ou tamanho do arquivo remontado divergente.")
             out.flush()
             os.fsync(out.fileno())
-        self._set_stage(tid, "finalizing", "Finalizando arquivo", False)
-        self._publish_download(row, part, dest)
+            if expected_hash is None:
+                self._register_import_hash(row, digest)
+            self._set_stage(tid, "finalizing", "Finalizando arquivo", False)
+            self._publish_download(row, dest, parent, stage, out)
 
-    def _publish_download(self, row, part: Path, dest: Path) -> None:
-        self._check_contained(row)
-        # O conteúdo já foi validado. Antes do link, `part` e `dest` são o mesmo inode.
-        restore_mtime(part, row["source_modified_at"])
+    def _register_import_hash(self, row, digest: str) -> None:
+        with self.catalog.transaction() as db:
+            current = self.catalog.require(db, row["node_id"])
+            if current["sha256"] is not None and current["sha256"] != digest:
+                raise VaultError("integrity", "O SHA-256 diverge do primeiro registro.")
+            if current["sha256"] is None:
+                db.execute(
+                    "UPDATE node SET sha256=?,integrity='recorded' WHERE id=?",
+                    (digest, row["node_id"]),
+                )
+                self.catalog.record(db, "record_hash", [row["node_id"]])
+            # A referência não existia quando esta leitura começou.
+            db.execute("UPDATE transfer SET verified_sha256=0 WHERE id=?", (row["id"],))
+
+    def _publish_download(
+        self, row, dest: Path, parent: int, stage: int, out, *, already_linked=False
+    ) -> None:
+        fd = out.fileno()
+        name, _ = self._stage_name(row)
+        destination.verify_path(dest.parent, parent)
+        destination.verify_child(parent, name, stage)
+        if not already_linked and restore_mtime(fd, row["source_modified_at"]):
+            os.fsync(fd)
         with self.catalog.transaction() as db:
             self._finish(db, row["id"])
-            try:
-                os.link(part, dest, follow_symlinks=False)
-            except FileExistsError:
-                if dest.is_symlink() or not os.path.samefile(dest, part):
+            destination.verify_path(dest.parent, parent)
+            destination.verify_child(parent, name, stage)
+            if already_linked:
+                current = destination.entry(parent, dest.name)
+                if current is None or not os.path.samestat(os.fstat(fd), current):
+                    raise destination.changed()
+            else:
+                try:
+                    os.link(
+                        f"/proc/self/fd/{fd}", dest.name, dst_dir_fd=parent, follow_symlinks=True
+                    )
+                except FileExistsError:
                     raise VaultError("destination_exists", "Destino já existe.") from None
-            fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            os.fsync(parent)
+            destination.verify_path(dest.parent, parent)
+            current = destination.entry(parent, dest.name)
+            if current is None or not os.path.samestat(os.fstat(fd), current):
+                raise destination.changed()
             db.execute("UPDATE node SET opened_at=? WHERE id=?", (time.time_ns(), row["node_id"]))
             self.catalog.record(db, "open", [row["node_id"]])
-        try:
-            part.unlink(missing_ok=True)
-        except OSError:
-            # A remoção do segundo link pode ser repetida na reabertura do catálogo.
-            pass
 
     def _copy_verify(self, inp, out, volume: dict, total, tid: int) -> bool:
         digest = hashlib.sha256()
@@ -1261,7 +1565,7 @@ class Transfers:
             if out is not None:
                 out.write(data)
             remaining -= len(data)
-        return digest.hexdigest() == volume["sha256"]
+        return volume["sha256"] is None or digest.hexdigest() == volume["sha256"]
 
     def _finish(self, db, tid: int) -> None:
         command = self._select(db, tid)["command"]

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
+from vaultgram.poc.events import parse_caption
+
 STORAGE_PROTOCOL_VERSION = 1
 MAX_VOLUME = 2_000_000_000
 Progress = Callable[[int, int], None]
@@ -43,6 +45,42 @@ class RemoteDocument:
     ref: MessageRef
     caption: str
     size: int
+
+
+@dataclass(frozen=True)
+class TelegramSource:
+    chat_id: int
+    title: str
+
+
+@dataclass(frozen=True)
+class TelegramDocument:
+    ref: MessageRef
+    name: str
+    size: int | None
+    date: int | None
+    mime: str | None
+    caption: str = ""
+
+    @property
+    def kind(self) -> str:
+        return telegram_document_kind(self.caption)
+
+
+def telegram_document_kind(caption: str) -> str:
+    if not re.match(r"^VG[0-9]+ ", caption):
+        return "document"
+    try:
+        cap = parse_caption(caption)
+    except RecursionError:
+        cap = None
+    return "manifest" if cap and cap.get("t") == "manifest" else "protocol"
+
+
+@dataclass(frozen=True)
+class TelegramPage:
+    documents: tuple[TelegramDocument, ...]
+    next_cursor: int | None = None
 
 
 StorageEnvironment = Literal["simulation", "test", "production"]
@@ -110,6 +148,8 @@ class Node:
     # Instantes do arquivo de origem (ns UTC). None = desconhecido ou indisponível.
     source_created_at: int | None = None
     source_modified_at: int | None = None
+    telegram_message_at: int | None = None
+    integrity: Literal["unknown", "recorded", "known"] | None = None
 
 
 @dataclass(frozen=True)
@@ -166,11 +206,29 @@ class Transport(Protocol):
 
 
 @runtime_checkable
+class TelegramImportTransport(Transport, Protocol):
+    def resolve_import_source(self, address: str) -> TelegramSource: ...
+
+    def import_documents(self, chat_id: int, query: str, cursor: int) -> TelegramPage: ...
+
+    def read_import_manifest(self, expected: TelegramDocument, dest: Path) -> None: ...
+
+    def copy_document(
+        self,
+        ref: MessageRef,
+        source_caption: str,
+        size: int,
+        caption: str,
+        control: TransferControl,
+    ) -> RemoteDocument: ...
+
+
+@runtime_checkable
 class PurgeTransport(Transport, Protocol):
     """Capacidade opcional de consulta e remoção de um documento exato."""
 
     def get_document(self, chat_id: int, message_id: int) -> RemoteDocument | None:
-        """None confirma ausência no canal. Uma falha de consulta deve lançar erro."""
+        """Consulta exata. Sem cache, None confirma ausência. Falhas devem lançar erro."""
         ...
 
     def delete_document(self, expected: RemoteDocument) -> None:
@@ -185,7 +243,9 @@ class AuthorizedPurgeTransport(PurgeTransport, Protocol):
 
     def reconcile_document(
         self, chat_id: int, message_id: int, *, acknowledged: bool = False
-    ) -> RemoteDocument | None: ...
+    ) -> RemoteDocument | None:
+        """Ausência só é confirmada com recibo, inclusive antes da primeira tentativa local."""
+        ...
 
     def _authorize_purge_volume(
         self, expected: RemoteDocument, on_acknowledged: Callable[[], None]

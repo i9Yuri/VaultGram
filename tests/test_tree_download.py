@@ -225,6 +225,85 @@ def test_tree_download_blocks_symlinks_at_enqueue_and_runtime(tmp_path, remote):
         assert not list(outside.iterdir())
 
 
+@pytest.mark.parametrize("recursive", [False, True])
+def test_download_rejects_replaced_destination_directory(tmp_path, remote, recursive):
+    source = make_file(tmp_path / "src" / "input", b"0123456789abcdef", MTIME_A)
+    root = tmp_path / "chosen"
+    root.mkdir()
+    with vault(tmp_path / "catalog.db", remote) as svc:
+        folder = svc.mkdir("Folder")
+        node = upload_file(svc, source, folder)
+        if recursive:
+            (tid,) = svc.enqueue_tree_download([folder], root)
+        else:
+            tid = svc.enqueue_download(node, root / source.name)
+        moved = tmp_path / "moved"
+        root.rename(moved)
+        root.mkdir()
+        if recursive:
+            (root / "Folder").mkdir()
+        svc.run_ready()
+        assert svc.transfer(tid).error == "unsafe_destination"
+        assert not list(root.rglob(source.name))
+        assert not list(moved.rglob(source.name))
+
+
+def test_download_rechecks_directory_before_publication(tmp_path, remote):
+    source = make_file(tmp_path / "src" / "input", b"0123456789abcdef", MTIME_A)
+    root = tmp_path / "chosen"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    download = remote.download
+    with vault(tmp_path / "catalog.db", remote) as svc:
+        node = upload_file(svc, source)
+        tid = svc.enqueue_download(node, root / "out")
+        moved = tmp_path / "moved"
+
+        def switch_parent(*args):
+            download(*args)
+            if root.is_dir() and not root.is_symlink():
+                root.rename(moved)
+                root.symlink_to(outside, target_is_directory=True)
+
+        remote.download = switch_parent
+        svc.run_ready()
+        assert svc.transfer(tid).error == "unsafe_destination"
+        assert not list(outside.iterdir())
+        assert not (moved / "out").exists()
+        root.unlink()
+        moved.rename(root)
+        remote.download = download
+        svc.resume(tid)
+        svc.run_ready()
+        assert (root / "out").read_bytes() == source.read_bytes()
+        assert (root / "out").stat().st_mtime_ns == MTIME_A
+
+
+def test_publication_uses_verified_descriptor_if_staging_name_changes(
+    tmp_path, remote, monkeypatch
+):
+    source = make_file(tmp_path / "src" / "input", b"original", MTIME_A)
+    root = tmp_path / "chosen"
+    root.mkdir()
+    with vault(tmp_path / "catalog.db", remote) as svc:
+        node = upload_file(svc, source)
+        tid = svc.enqueue_download(node, root / "out")
+        publish = svc._transfers._publish_download
+
+        def rename_staging_entry(*args, **kwargs):
+            (stage,) = root.glob(".vaultgram-*.d")
+            (stage / "data").rename(stage / "verified")
+            (stage / "data").write_bytes(b"substituto")
+            publish(*args, **kwargs)
+
+        monkeypatch.setattr(svc._transfers, "_publish_download", rename_staging_entry)
+        svc.run_ready()
+        assert svc.transfer(tid).state == "done"
+        assert (root / "out").read_bytes() == source.read_bytes()
+        assert (root / "out").stat().st_mtime_ns == MTIME_A
+
+
 def test_tree_download_corrupt_volume_fails_and_persists_destination_across_restart(
     tmp_path, remote
 ):

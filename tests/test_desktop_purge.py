@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from test_core_storage import MemoryTransport, vault
 from test_desktop import app as desktop_app
 from test_desktop import until
+from test_orphan_plan import stopped_upload
 from test_purge_execution import PurgeTransportFake
 from vaultgram.core.contracts import Change, VaultError
 from vaultgram.ui.controller import DesktopController, Route
@@ -19,7 +20,7 @@ app = desktop_app
 @pytest.fixture
 def desktop(app, tmp_path):
     @contextmanager
-    def open_window(remote, *, seed=True):
+    def open_window(remote, *, seed=True, seed_orphan=False):
         @contextmanager
         def factory(_concurrency, _report):
             with vault(tmp_path / "catalog.db", remote) as svc:
@@ -32,6 +33,8 @@ def desktop(app, tmp_path):
                     other = svc.mkdir("Outra")
                     svc.change([Change(folder, "trash"), Change(other, "trash")])
                     svc.sync()
+                if seed_orphan:
+                    stopped_upload(svc, remote, tmp_path)
                 yield svc
 
         controller = DesktopController(factory)
@@ -129,6 +132,31 @@ def test_blockers_are_explained_without_reserving(app, desktop):
         assert controller._service.purge_operations() == ()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_orphan_maintenance_previews_and_requires_confirmation(app, desktop, enabled):
+    remote = PurgeTransportFake() if enabled else MemoryTransport()
+    with desktop(remote, seed_orphan=True) as (window, controller):
+        window._set_route(Route("settings"))
+        maintenance = window.settings_page.storage_panel.maintenance_button
+        answer = QMessageBox.StandardButton.No if enabled else QMessageBox.StandardButton.Ok
+        seen, _timer = observe_dialog(window, answer)
+        maintenance.click()
+        until(app, lambda: seen)
+        assert "1 volume descartável" in seen[0][0]
+        assert "7 B" in seen[0][0]
+        assert controller._service.purge_operations() == ()
+        if enabled:
+            assert seen[0][1] == "Voltar"
+            confirmed, _timer = observe_dialog(window, QMessageBox.StandardButton.Yes)
+            maintenance.click()
+            until(
+                app, lambda: confirmed and "Limpeza simulada concluída" in window.purge_note.text()
+            )
+            assert controller.purge_operation.confirmed_volumes == 1
+        else:
+            assert "apenas em simulação" in seen[0][0]
+
+
 def test_progress_uncertain_and_resume_after_reopening(app, desktop):
     remote = PurgeTransportFake()
     entered, release = Event(), Event()
@@ -154,9 +182,21 @@ def test_progress_uncertain_and_resume_after_reopening(app, desktop):
         until(app, window.purge_resume.isEnabled)
         assert "Resposta perdida" in window.purge_note.text()
         assert "concluída" not in window.purge_note.text().lower()
+        assert controller.mutations_allowed
+        assert not controller.can_recover
+        assert not window.empty_trash_button.isEnabled()
+        assert "transferências" in window.purge_note.text().lower()
+
+        def published():
+            with remote.lock:
+                return any(b"Pasta independente" in data for _, data in remote.data.values())
+
+        controller.mkdir("Pasta independente", None)
+        until(app, published)
     remote.after_delete = lambda: None
     with desktop(remote, seed=False) as (window, controller):
         assert window.purge_resume.isEnabled()
+        assert controller.mutations_allowed
         window.purge_resume.click()
         until(app, lambda: "Exclusão concluída" in window.purge_note.text())
         assert controller.mutations_allowed

@@ -30,3 +30,9 @@ O núcleo depende da stdlib e reaproveita a codificação pura de volumes e lege
 - Um manifesto individual é publicado depois dos volumes e antes de confirmar a criação do arquivo no SQLite. O journal e os snapshots carregam os manifestos necessários à reconstrução.
 - A recuperação reconcilia o prefixo local com o remoto, valida a continuidade e aplica mudanças e tombstones em uma transação. Renomear, mover e restaurar alteram somente o catálogo.
 - O ambiente real atual usa o canal VaultGram Test para dados e catálogo. O namespace separa catálogos dentro do canal. Separação entre canais de dados e catálogo e perfil de produção permanecem no desenho futuro.
+
+## Importação de documentos
+
+O desktop consulta uma origem explícita por meio da fachada. O núcleo persiste a seleção na fila de transferências e pede ao transporte uma cópia nativa por mensagem. A identidade da cópia e as etapas de confirmação sobrevivem ao reinício. Cada referência no novo manifesto aponta para o canal do perfil ativo.
+
+O manifesto de documento avulso registra uma referência e tamanho, com SHA-256 de conteúdo desconhecido. A primeira leitura completa registra o hash no catálogo e no journal. Para conjuntos VaultGram, o leitor existente valida o manifesto, e cada volume faz parte do plano apenas quando está explicitamente referenciado. Os hashes disponíveis continuam a ser verificados no download.

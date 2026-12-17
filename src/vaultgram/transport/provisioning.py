@@ -141,14 +141,20 @@ class TdlibProvisioningGateway:
     def open_channel(self, identity: StorageIdentity, *, writable: bool = False):
         if identity.environment != "production":
             raise VaultError("config", "O provisionamento não pode acessar um perfil de teste.")
-        StorageProfile(identity, self._config_root, self._data_root).validate()
+        profile = StorageProfile(identity, self._config_root, self._data_root)
+        profile.validate()
         with self._lock:
             parent = self._td.policy
             if not isinstance(parent, _SetupPolicy):
                 raise VaultError("busy", "Já há um canal em inspeção nesta sessão.")
             policy = _SetupChannelPolicy(identity, writable=writable)
             self._td.policy = policy
-            adapter = _SetupTransport(self._td, identity.chat_id, identity=identity)
+            adapter = _SetupTransport(
+                self._td,
+                identity.chat_id,
+                identity=identity,
+                cache_dir=profile.data_dir / "tdlib_files",
+            )
             try:
                 with adapter._operation():
                     group_id = _private_channel_group(adapter, require_owner=True)

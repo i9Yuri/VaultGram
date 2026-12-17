@@ -116,15 +116,21 @@ def test_prod_transport_must_be_bound_and_cannot_adopt_a_test_catalog(tmp_path):
 
 
 def test_configured_transport_uses_numeric_identity_and_separate_profile(roots, monkeypatch):
+    from test_core_tdlib import CAPTION, message
+    from vaultgram.core.contracts import MessageRef
+
     cfg, data = roots
     profile = load_storage_profile(cfg, data, "production")
+    cached = profile.data_dir / "tdlib_files" / "sample"
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"abc")
     calls = []
 
     class StubTd:
         def __init__(self, *, policy):
             self.policy = policy
 
-        def call(self, request):
+        def call(self, request, **_):
             self.policy.check(request)
             calls.append(request["@type"])
             if request["@type"] == "getChat":
@@ -138,6 +144,12 @@ def test_configured_transport_uses_numeric_identity_and_separate_profile(roots, 
                         "supergroup_id": 43,
                     },
                 }
+            if request["@type"] == "getMessage":
+                doc = {**message(), "chat_id": PROD_CHAT}
+                self.policy.harvest(doc)
+                return doc
+            if request["@type"] == "downloadFile":
+                return {"local": {"is_downloading_completed": True, "path": str(cached)}}
             return {
                 "@type": "supergroup",
                 "id": 43,
@@ -165,7 +177,10 @@ def test_configured_transport_uses_numeric_identity_and_separate_profile(roots, 
         assert not transport.purge_enabled
         with pytest.raises(tdlib.Forbidden):
             transport._td.policy.check({"@type": "getChat", "chat_id": TEST_CHAT})
-    assert calls == ["getChat", "getSupergroup"]
+        result = data / "result"
+        transport.download(MessageRef(PROD_CHAT, 100, "unique"), CAPTION, result, lambda *_: None)
+        assert result.read_bytes() == b"abc"
+    assert calls == ["getChat", "getSupergroup", "getMessage", "downloadFile"]
 
 
 def test_catalog_mismatch_is_detected_before_tdlib(roots, monkeypatch, tmp_path):

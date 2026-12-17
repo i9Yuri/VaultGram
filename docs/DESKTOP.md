@@ -12,6 +12,26 @@ Para adicionar o VaultGram ao menu de aplicativos do Plasma, execute `./scripts/
 
 O desktop abre inicialmente no **VaultGram Test** e reutiliza a sessão TDLib existente. O perfil de teste conserva os caminhos históricos da PoC, o catálogo `desktop/vault-test.db` e o namespace `desktop-v1`. O perfil escolhido fica em `desktop.ini` depois que a sessão é validada.
 
+## Identidade visual VaultGram Navy
+
+A interface desktop usa a paleta oficial fixa, independentemente da aparência do sistema. **Configurações → Aparência** identifica o tema em uso. Os tokens em `src/vaultgram/ui/theme.py` e os valores abaixo são a referência para o assistente de configuração, instaladores, Windows e Android.
+
+| Cor | Valor | Uso |
+|---|---|---|
+| Midnight Navy | `#080F1C` | Fundo principal |
+| Deep Navy | `#0E192B` | Navegação, barras e rodapé |
+| Ocean Navy | `#152238` | Painéis, campos, menus e diálogos |
+| Steel Navy | `#1D304D` | Superfícies elevadas, divisores e hover |
+| Royal Navy | `#27466D` | Seleções e botões principais |
+| Atlantic Blue | `#365D8D` | Pressionamento e realce de interação |
+| Soft Blue | `#7199C6` | Ícones ativos, foco e progresso |
+| Mist Blue | `#A3B5CC` | Texto secundário e ícones auxiliares |
+| Ice White | `#EDF2F9` | Texto principal |
+
+Sucesso usa verde, atenção usa âmbar, erro usa vermelho claro e ações destrutivas usam vermelho claro sobre fundo vinho quando realçadas. A aparência de seletores de arquivos nativos e notificações do Plasma é definida pelo sistema.
+
+Em janelas estreitas, incluindo a dimensão mínima de 990 × 640, os grupos da barra de arquivos podem ocupar duas linhas. Passe o ponteiro sobre nomes, etapas ou resumos abreviados no painel de transferências para ler o texto completo. Os seletores de armazenamento e destino da importação exibem o valor completo em uma dica.
+
 ## Armazenamento de produção
 
 - Em **Configurações → Telegram e catálogo**, consulte o ambiente ativo, o canal, o namespace e a versão do protocolo. Produção usa credenciais e sessão próprias. O fluxo requer `production/credentials.json` na raiz de configuração do VaultGram. O desktop solicita telefone, código ou senha de duas etapas se a sessão de produção precisar de autenticação.
@@ -19,7 +39,15 @@ O desktop abre inicialmente no **VaultGram Test** e reutiliza a sessão TDLib ex
 - **Retomar configuração…** continua a partir da fase persistida. Se a criação ficar sem confirmação, informe o ID de um canal cuja descrição contenha a marca exibida. O VaultGram verifica a marca antes de continuar e evita reenviar a criação.
 - **Usar produção…** e **Usar teste…** fecham a sessão atual e abrem a selecionada em segundo plano. A troca exige que as transferências pendentes e os lotes de exclusão estejam resolvidos e que as alterações locais tenham sido sincronizadas. Se o perfil de destino falhar, o aplicativo tenta reabrir o perfil anterior. Cada ambiente conserva seu próprio catálogo e seus arquivos.
 
+## Manutenção do armazenamento
+
+Em **Configurações → Telegram e catálogo → Verificar volumes órfãos…**, consulte os descartáveis, os bytes conhecidos que a limpeza liberaria, os recuperáveis preservados e os impedimentos. Uma sessão simulada com transporte habilitado pede confirmação explícita. O painel mostra volumes confirmados e confirmações incertas e oferece **Retomar limpeza** após uma interrupção. Teste e produção exibem o inventário local. A manutenção é manual.
+
 ## Operação
+
+Em **Novo → Importar do Telegram**, informe o `@usuário` público ou o ID de uma conversa conhecida pela sessão. Abra a origem, busque documentos ou carregue mais resultados e selecione uma ou mais linhas. Escolha a pasta virtual e confirme. A central de **Transferências** mostra a cópia, a confirmação remota e eventuais erros.
+
+Para um conjunto VaultGram, selecione seu manifesto. Documentos com proteção do Telegram e itens sem nome ou tamanho disponível ficam impedidos. Em **Detalhes**, a data da mensagem aparece separada das datas originais. O primeiro download completo de um documento avulso registra o SHA-256. Downloads seguintes verificam esse valor.
 
 - Use **Novo**, `Ctrl+Shift+N` para criar uma pasta, `Ctrl+U` para selecionar arquivos ou arraste arquivos e diretórios do Dolphin sobre a pasta aberta.
 - A barra de ações opera sobre a seleção. `F2` renomeia um item, `Delete` envia à lixeira ou restaura na vista Lixeira, `Ctrl+D` alterna favoritos e `Alt+Enter` abre detalhes. Use `Ctrl+F` para a busca, `Alt+←` e `Alt+→` para o histórico e `F5` para recarregar o catálogo local e tentar publicar revisões pendentes.
@@ -28,7 +56,7 @@ O desktop abre inicialmente no **VaultGram Test** e reutiliza a sessão TDLib ex
 - **Recuperar catálogo remoto** solicita confirmação. Ao detectar um catálogo remoto para um banco novo, o VaultGram oferece a recuperação antes de aceitar alterações locais. O uso de um único escritor por namespace continua valendo.
 - A coluna **Expiração**, a grade e os detalhes da Lixeira mostram quanto falta para o fim do prazo. Passe o ponteiro sobre o prazo para consultar a data e hora em UTC. **Impedido** indica que o item vencido tem proteção ativa ou descendentes ainda no prazo. **Exclusão pendente** indica um lote reservado que ainda aguarda conclusão.
 - Na Lixeira, **Excluir definitivamente…** aparece na barra e no menu contextual da seleção. **Esvaziar lixeira…** inclui toda a lixeira. A confirmação informa arquivos, pastas e tamanho lógico, incluindo descendentes. Antes de autorizar, confira a seleção. A exclusão é irreversível.
-- Em uma sessão habilitada, o painel mostra volumes confirmados, confirmações incertas e falhas. Use **Retomar exclusão** para continuar um lote interrompido, inclusive após reabrir. Uma reserva bloqueia restaurações, alterações do catálogo e comandos de transferência até o lote terminar.
+- Em uma sessão habilitada, o painel mostra volumes confirmados, confirmações incertas e falhas. Use **Retomar exclusão** para continuar um lote interrompido, inclusive após reabrir. Enquanto o tombstone aguarda confirmação remota, alterações do catálogo e transferências ficam bloqueadas. Se a execução parar após confirmar o tombstone, alterações e transferências de outros itens voltam a funcionar. Outra exclusão, recuperação do catálogo e troca de perfil aguardam a conclusão do lote.
 - A sessão TDLib aberta pelo desktop mantém a exclusão remota desabilitada. A Lixeira indica esse estado, e as ações destrutivas ficam desabilitadas. A validação deste fluxo foi feita por simulação.
 
 ## Verificação sem acesso ao Telegram

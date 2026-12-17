@@ -1,6 +1,7 @@
 """Componentes reutilizados nas vistas desktop."""
 
 from PySide6.QtCore import (
+    QEvent,
     QItemSelection,
     QItemSelectionModel,
     QModelIndex,
@@ -15,6 +16,7 @@ from PySide6.QtGui import QColor, QDrag, QPainter, QPalette, QPen, QPixmap, QTex
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QBoxLayout,
     QHBoxLayout,
     QLabel,
     QListView,
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
 from .controller import local_drop_paths
 from .icons import icon
 from .models import EXPIRATION, decode_internal_drag, file_icon
+from .theme import NAVY
 
 
 def can_move_items(items: tuple[dict, ...], target_folder_id: str | None) -> bool:
@@ -61,8 +64,7 @@ def button(text: str, slot=None, *, glyph="", style="") -> QPushButton:
     widget = QPushButton(text)
     widget.setObjectName(style)
     if glyph:
-        widget.setProperty("glyph", glyph)
-        widget.setIcon(icon(glyph))
+        widget.setIcon(icon(glyph, NAVY["ink"]) if style == "primary" else icon(glyph))
         widget.setIconSize(QSize(18, 18))
     if slot is not None:
         widget.clicked.connect(slot)
@@ -75,6 +77,86 @@ def row(*widgets, spacing=8) -> QHBoxLayout:
     for widget in widgets:
         layout.addWidget(widget)
     return layout
+
+
+class AdaptiveToolbar(QWidget):
+    """Empilha grupos inteiros quando os controles deixam de caber em linha."""
+
+    def __init__(self):
+        super().__init__()
+        layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        layout.setContentsMargins(0, 1, 0, 1)
+        layout.setSpacing(6)
+
+    def add_group(self, group):
+        widget = QWidget(self)
+        group.setContentsMargins(0, 0, 0, 0)
+        widget.setLayout(group)
+        self.layout().addWidget(widget)
+        return widget
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            layout = self.layout()
+            groups = [layout.itemAt(i).widget() for i in range(layout.count())]
+            visible = [group for group in groups if not group.isHidden()]
+            required = sum(group.sizeHint().width() for group in visible)
+            required += layout.spacing() * max(0, len(visible) - 1)
+            direction = (
+                QBoxLayout.Direction.TopToBottom
+                if required > self.width()
+                else QBoxLayout.Direction.LeftToRight
+            )
+            if layout.direction() != direction:
+                layout.setDirection(direction)
+        return super().event(event)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        layout = self.layout()
+        hint.setWidth(
+            max(
+                (layout.itemAt(i).minimumSize().width() for i in range(layout.count())),
+                default=0,
+            )
+        )
+        return hint
+
+
+class ElidedLabel(QLabel):
+    """Mostra uma linha abreviada e mantém o texto integral acessível."""
+
+    def __init__(self, text="", style="", *, mode=Qt.TextElideMode.ElideRight):
+        super().__init__()
+        self._mode = mode
+        self.setObjectName(style)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text):
+        if text == getattr(self, "_full_text", None):
+            return
+        self._full_text = text
+        self.setAccessibleName(text)
+        self.setToolTip(text)
+        self.updateGeometry()
+        self._fit_text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_text()
+
+    def _fit_text(self):
+        shown = self.fontMetrics().elidedText(
+            self._full_text, self._mode, self.contentsRect().width()
+        )
+        super().setText(shown)
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        hint.setWidth(self.fontMetrics().horizontalAdvance(self._full_text))
+        return hint
 
 
 class DropView:
@@ -219,11 +301,11 @@ def build_drag_pixmap(nodes, widget: QWidget) -> tuple[QPixmap, QPoint]:
     if len(nodes) == 1:
         node = nodes[0]
         glyph = file_icon(node)
-        color = "#73afe9" if glyph == "folder" else "#739abf"
+        color = NAVY["accent"] if glyph == "folder" else NAVY["muted"]
         text = fm.elidedText(node.name, Qt.TextElideMode.ElideRight, 220)
     else:
         glyph = "folder" if all(n.kind == "folder" for n in nodes) else "file"
-        color = "#73afe9"
+        color = NAVY["accent"]
         text = f"{len(nodes)} itens"
     icon_size = 18
     pad_x, pad_y, gap = 10, 6, 8
@@ -447,6 +529,7 @@ class GridItemDelegate(QStyledItemDelegate):
 
     def paint(self, painter, option, index):
         self.initStyleOption(option, index)
+        option.showDecorationSelected = True
         style = QApplication.style()
         style.drawPrimitive(
             QStyle.PrimitiveElement.PE_PanelItemViewItem, option, painter, option.widget
@@ -484,6 +567,8 @@ class GridItemDelegate(QStyledItemDelegate):
             painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, tail)
         if expiry := index.data(EXPIRATION):
             font = painter.font()
+            if expiry[2]:
+                painter.setPen(QColor(NAVY["warning"]))
             font.setBold(expiry[2])
             painter.setFont(font)
             expiry_rect = QRect(rect.x() + 5, rect.y() + 91, rect.width() - 10, 22)
@@ -623,7 +708,8 @@ class EmptyState(DropView, QWidget):
         stack.addStretch()
 
     def show_message(self, glyph: str, title: str, note: str, action: str = "") -> None:
-        self.art.setPixmap(icon(glyph, "#739abf").pixmap(46, 46))
+        color = NAVY["danger"] if glyph == "alert" else NAVY["accent"]
+        self.art.setPixmap(icon(glyph, color).pixmap(46, 46))
         self.title.setText(title)
         self.note.setText(note)
         self.actions.setText(action)

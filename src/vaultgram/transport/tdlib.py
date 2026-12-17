@@ -5,7 +5,7 @@ import shutil
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock, local
+from threading import Condition, RLock, local
 from time import monotonic
 
 from vaultgram.core.catalog import Catalog
@@ -14,11 +14,16 @@ from vaultgram.core.contracts import (
     Progress,
     RemoteDocument,
     StorageIdentity,
+    TelegramDocument,
+    TelegramPage,
+    TelegramSource,
     TransferControl,
     VaultError,
+    telegram_document_kind,
 )
-from vaultgram.core.remote import HEX, UUID
+from vaultgram.core.remote import HEX, MAX_METADATA, UUID, valid_copy_caption
 from vaultgram.core.storage import TDLIB_CHANNEL_ID_BASE, StorageProfile, load_storage_profile
+from vaultgram.core.telegram_import import source_chat
 from vaultgram.poc.events import build_caption, document_ref, parse_caption, send_outcome
 from vaultgram.poc.policy import PURGE_REQUESTS, Forbidden, Policy
 from vaultgram.poc.tdjson_ctypes import CtypesTdjson
@@ -44,6 +49,24 @@ def _server_message_id(value) -> bool:
     return type(value) is int and 0 < value < (1 << 51) and value % SERVER_ID_UNIT == 0
 
 
+def _copy_request(chat_id: int, source: int, message_id: int, caption: str) -> dict:
+    return {
+        "@type": "sendMessage",
+        "chat_id": chat_id,
+        "input_message_content": {
+            "@type": "inputMessageForwarded",
+            "from_chat_id": source,
+            "message_id": message_id,
+            "copy_options": {
+                "@type": "messageCopyOptions",
+                "send_copy": True,
+                "replace_caption": True,
+                "new_caption": {"@type": "formattedText", "text": caption},
+            },
+        },
+    }
+
+
 class VaultChannelPolicy(Policy):
     _test_purge = False
 
@@ -58,6 +81,7 @@ class VaultChannelPolicy(Policy):
         self._purge_chat = chat_id
         self._purge_enabled = False
         self._purge_scope = local()
+        self._import_scope = local()
         self._delete_acknowledged: dict[int, bool] = {}
 
     def allow_chat(self, chat_id: int) -> None:
@@ -127,8 +151,93 @@ class VaultChannelPolicy(Policy):
             self._delete_acknowledged[ids[0]] = False
 
     def harvest(self, response) -> None:
-        if getattr(self._purge_scope, "request", None) is None:
-            super().harvest(response)
+        if (
+            getattr(self._purge_scope, "request", None) is not None
+            or getattr(self._import_scope, "request", None) is not None
+            or getattr(self._import_scope, "file_id", None) is not None
+        ):
+            return
+        # Páginas do histórico nunca são usadas para autorizar download.
+        if isinstance(response, dict) and response.get("@type") == "messages":
+            return
+        super().harvest(response)
+
+    @contextmanager
+    def _permit_import_request(self, request: dict):
+        self._import_scope.request = request
+        try:
+            yield
+        finally:
+            self._import_scope.request = None
+
+    @contextmanager
+    def _permit_import_manifest(self, file_id: int):
+        self._import_scope.file_id = file_id
+        try:
+            yield
+        finally:
+            self._import_scope.file_id = None
+
+    def _check_import(self, req: dict) -> None:
+        kind = req["@type"]
+        if kind == "searchPublicChat":
+            valid = set(req) == {"@type", "username"} and re.fullmatch(
+                r"[A-Za-z0-9_]{1,32}", req["username"]
+            )
+        elif kind == "sendMessage":
+            content = req.get("input_message_content", {})
+            source, mid = content.get("from_chat_id"), content.get("message_id")
+            text = content.get("copy_options", {}).get("new_caption", {}).get("text", "")
+            cap = parse_caption(text) or {}
+            namespace = cap.get("ns")
+            valid = (
+                type(source) is int
+                and 0 < abs(source) < 2**53
+                and _server_message_id(mid)
+                and isinstance(namespace, str)
+                and re.fullmatch(r"[a-z0-9_-]{1,40}", namespace)
+                and valid_copy_caption(text, cap, namespace)
+                and req == _copy_request(self._purge_chat, source, mid, text)
+            )
+        else:
+            source = req.get("chat_id")
+            valid = (
+                type(source) is int
+                and 0 < abs(source) < 2**53
+                and (
+                    (kind == "getChat" and set(req) == {"@type", "chat_id"})
+                    or (
+                        kind in {"getMessage", "getMessageProperties"}
+                        and set(req) == {"@type", "chat_id", "message_id"}
+                        and _server_message_id(req["message_id"])
+                    )
+                    or (
+                        kind == "searchChatMessages"
+                        and set(req)
+                        == {
+                            "@type",
+                            "chat_id",
+                            "query",
+                            "from_message_id",
+                            "offset",
+                            "limit",
+                            "filter",
+                        }
+                        and req["filter"] == {"@type": "searchMessagesFilterDocument"}
+                        and req["offset"] == 0
+                        and req["limit"] == 50
+                        and isinstance(req["query"], str)
+                        and len(req["query"]) <= 256
+                        and (
+                            req["from_message_id"] == 0
+                            or _server_message_id(req["from_message_id"])
+                        )
+                    )
+                )
+            )
+        if not valid:
+            raise Forbidden("Requisição de importação fora do escopo permitido.")
+        self._import_scope.request = False
 
     @property
     def preliminary_path(self) -> str | None:
@@ -169,6 +278,21 @@ class VaultChannelPolicy(Policy):
     def check(self, req: dict) -> None:
         kind = req["@type"]
         with self._lock:
+            if req == getattr(self._import_scope, "request", None):
+                return self._check_import(req)
+            file_id = getattr(self._import_scope, "file_id", None)
+            if (
+                kind == "downloadFile"
+                and file_id is not None
+                and req.get("file_id") == file_id
+                and file_id in self.download_ids
+                and set(req) == {"@type", "file_id", "priority", "offset", "limit", "synchronous"}
+                and req["offset"] == req["limit"] == 0
+                and req["synchronous"] is True
+                and type(req["priority"]) is int
+                and 1 <= req["priority"] <= 32
+            ):
+                return
             if kind in PURGE_REQUESTS:
                 return self._check_purge(req)
             if (
@@ -247,7 +371,14 @@ def translate_error(code: int, message: str, *, lookup: bool = False) -> VaultEr
 class TdlibTransport:
     environment = "test"
 
-    def __init__(self, td: Td, chat_id: int, *, identity: StorageIdentity | None = None):
+    def __init__(
+        self,
+        td: Td,
+        chat_id: int,
+        *,
+        identity: StorageIdentity | None = None,
+        cache_dir: Path | None = None,
+    ):
         if (
             not isinstance(td.policy, VaultChannelPolicy)
             or td.policy.allowed_chats != {chat_id}
@@ -263,9 +394,28 @@ class TdlibTransport:
         self.chat_id = chat_id
         self.storage_identity = identity
         self.environment = identity.environment if identity is not None else "test"
+        self._cache_dir = cache_dir if cache_dir is not None else DATA_DIR / "tdlib_files"
         self._lock = RLock()
         self._ops_lock = RLock()
         self._active_ops = 0
+        self._download_ready = Condition()
+        self._downloading: set[int] = set()
+
+    @contextmanager
+    def _download_slot(self, file_id: int, control: TransferControl | None):
+        # cancelDownloadFile e o cache são compartilhados por file_id.
+        with self._download_ready:
+            while file_id in self._downloading:
+                if control is not None:
+                    control.check()
+                self._download_ready.wait(0.1)
+            self._downloading.add(file_id)
+        try:
+            yield
+        finally:
+            with self._download_ready:
+                self._downloading.remove(file_id)
+                self._download_ready.notify_all()
 
     @contextmanager
     def _operation(self, control: TransferControl | None = None, *, concurrent: bool = False):
@@ -328,6 +478,182 @@ class TdlibTransport:
             **({"check": control.check} if control else {}),
             **({"timeout": timeout} if timeout is not None else {}),
         )
+
+    def _import_request(self, request: dict, *, control: TransferControl | None = None) -> dict:
+        with self._td.policy._permit_import_request(request):
+            return self._td.call(
+                request,
+                timeout=PUBLICATION_TIMEOUT,
+                **({"check": control.check} if control is not None else {}),
+            )
+
+    def _import_chat(self, chat_id: int) -> dict:
+        chat = self._import_request({"@type": "getChat", "chat_id": source_chat(chat_id)})
+        if chat.get("id") != chat_id:
+            raise VaultError("import_source", "O Telegram retornou outra conversa.")
+        return chat
+
+    @staticmethod
+    def _source(chat: dict) -> TelegramSource:
+        if chat.get("type", {}).get("@type") not in {
+            "chatTypePrivate",
+            "chatTypeBasicGroup",
+            "chatTypeSupergroup",
+        }:
+            raise VaultError("import_source", "Tipo de conversa indisponível para importação.")
+        if chat.get("has_protected_content"):
+            raise VaultError(
+                "import_protected", "O conteúdo desta conversa é protegido pelo Telegram."
+            )
+        return TelegramSource(source_chat(chat["id"]), chat.get("title") or str(chat["id"]))
+
+    def resolve_import_source(self, address: str) -> TelegramSource:
+        value = address.strip()
+        with self._operation():
+            if re.fullmatch(r"-?[0-9]{1,16}", value):
+                chat = self._import_chat(int(value))
+            elif re.fullmatch(r"@[A-Za-z0-9_]{1,32}", value):
+                chat = self._import_request({"@type": "searchPublicChat", "username": value[1:]})
+            else:
+                raise VaultError("import_source", "Informe o @usuário público ou o ID da conversa.")
+            return self._source(chat)
+
+    @staticmethod
+    def _import_document(message: dict, chat_id: int) -> TelegramDocument | None:
+        if (
+            message.get("chat_id") != chat_id
+            or not _server_message_id(message.get("id"))
+            or message.get("sending_state")
+        ):
+            return None
+        doc = document_ref(message)
+        if doc is None or not doc["uploaded"] or not doc["unique_id"]:
+            return None
+        content = message["content"]
+        caption = content.get("caption", {}).get("text", "")
+        date = message.get("date")
+        size = doc["size"]
+        return TelegramDocument(
+            MessageRef(chat_id, doc["message_id"], doc["unique_id"]),
+            doc["file_name"],
+            size if type(size) is int and 0 < size < 2**63 else None,
+            date if type(date) is int and 0 < date < 2**31 else None,
+            content["document"].get("mime_type") or None,
+            caption if telegram_document_kind(caption) != "document" else "",
+        )
+
+    def import_documents(self, chat_id: int, query: str, cursor: int) -> TelegramPage:
+        with self._operation():
+            self._source(self._import_chat(chat_id))
+            page = self._import_request(
+                {
+                    "@type": "searchChatMessages",
+                    "chat_id": chat_id,
+                    "query": query,
+                    "from_message_id": cursor,
+                    "offset": 0,
+                    "limit": 50,
+                    "filter": {"@type": "searchMessagesFilterDocument"},
+                }
+            )
+            docs = tuple(
+                doc
+                for msg in page.get("messages", [])
+                if (doc := self._import_document(msg, chat_id)) is not None
+            )
+            after = page.get("next_from_message_id")
+            return TelegramPage(
+                docs,
+                after if _server_message_id(after) and (not cursor or after < cursor) else None,
+            )
+
+    def _source_message(
+        self, ref: MessageRef, caption: str, size: int, control: TransferControl | None = None
+    ) -> tuple[TelegramDocument, dict, dict]:
+        self._source(self._import_chat(ref.chat_id))
+        params = {"chat_id": ref.chat_id, "message_id": ref.message_id}
+        msg = self._import_request({"@type": "getMessage", **params}, control=control)
+        doc = self._import_document(msg, ref.chat_id)
+        if doc is None or (doc.ref, doc.caption, doc.size) != (ref, caption, size):
+            raise VaultError("remote_identity", "O documento de origem mudou ou está indisponível.")
+        props = self._import_request({"@type": "getMessageProperties", **params}, control=control)
+        if (
+            props.get("can_be_forwarded") is not True
+            or props.get("can_be_copied") is not True
+            or props.get("has_protected_content_by_current_user")
+            or props.get("has_protected_content_by_other_user")
+        ):
+            raise VaultError(
+                "import_protected", "Documento protegido ou com cópia restrita pelo Telegram."
+            )
+        return doc, msg["content"]["document"]["document"], props
+
+    def copy_document(
+        self,
+        ref: MessageRef,
+        source_caption: str,
+        size: int,
+        caption: str,
+        control: TransferControl,
+    ) -> RemoteDocument:
+        with self._operation(control):
+            cap = parse_caption(caption) or {}
+            namespace = self.storage_identity.namespace if self.storage_identity else cap.get("ns")
+            if not isinstance(namespace, str) or not valid_copy_caption(caption, cap, namespace):
+                raise VaultError("forbidden", "A cópia precisa de identificação do perfil ativo.")
+            self._source_message(ref, source_caption, size, control)
+            request = _copy_request(self.chat_id, ref.chat_id, ref.message_id, caption)
+            control.before_publish()
+            try:
+                sent = self._import_request(request)
+            except TdRequestError as exc:
+                if exc.code in {400, 401, 403, 429}:
+                    control.publication_failed()
+                raise
+            if sent.get("sending_state"):
+
+                def matching(update: dict):
+                    if update.get("message", {}).get("chat_id") == self.chat_id:
+                        return update if send_outcome(update, sent["id"]) else None
+                    return None
+
+                update = self._td.pump_until(matching, timeout=PUBLICATION_TIMEOUT)
+                if update["@type"] == "updateMessageSendFailed":
+                    control.publication_failed()
+                    error = update["error"]
+                    raise translate_error(error["code"], error["message"])
+                sent = update["message"]
+            result = self._doc(sent)
+            if result is None or not _server_message_id(result.ref.message_id):
+                raise VaultError("send_unconfirmed", "O Telegram ainda não confirmou a cópia.")
+            control(result.size, size)
+            return result
+
+    def read_import_manifest(self, expected: TelegramDocument, dest: Path) -> None:
+        if (
+            expected.kind != "manifest"
+            or type(expected.size) is not int
+            or not 0 < expected.size <= MAX_METADATA
+        ):
+            raise VaultError("import_protocol", "Arquivo fora dos limites de manifesto.")
+        with self._operation():
+            doc, file, props = self._source_message(expected.ref, expected.caption, expected.size)
+            if doc != expected or props.get("can_be_saved") is not True:
+                raise VaultError(
+                    "import_protected", "O manifesto mudou ou o Telegram restringiu sua leitura."
+                )
+            with (
+                self._download_slot(file["id"], None),
+                self._td.policy._permit_import_manifest(file["id"]),
+            ):
+                self._download_file(
+                    file,
+                    RemoteDocument(doc.ref, doc.caption, expected.size),
+                    dest,
+                    lambda *_: None,
+                    None,
+                    source_manifest=True,
+                )
 
     @property
     def purge_enabled(self) -> bool:
@@ -703,69 +1029,87 @@ class TdlibTransport:
             if doc is None or doc.ref != ref or doc.caption != caption:
                 raise VaultError("remote_identity", "Referência ou legenda remota divergente.")
             file = message["content"]["document"]["document"]
-            file_id = file["id"]
-            cached = file.get("local", {}).get("is_downloading_completed", False)
-            priority = max(1, min(32, getattr(control, "priority", 16) if control else 16))
+            with self._download_slot(file["id"], control):
+                self._download_file(file, doc, dest, progress, control)
 
-            def sample(update: dict) -> None:
-                if update["id"] == file_id:
-                    progress(update.get("local", {}).get("downloaded_size", 0), doc.size)
+    def _download_file(
+        self,
+        file: dict,
+        doc: RemoteDocument,
+        dest: Path,
+        progress: Progress,
+        control: TransferControl | None,
+        *,
+        source_manifest: bool = False,
+    ) -> None:
+        file_id = file["id"]
+        cached = file.get("local", {}).get("is_downloading_completed", False)
+        priority = max(1, min(32, getattr(control, "priority", 16) if control else 16))
 
-            release_watch = (
-                self._td.watch_file(file_id, sample) if hasattr(self._td, "watch_file") else None
+        def sample(update: dict) -> None:
+            if update["id"] == file_id:
+                progress(update.get("local", {}).get("downloaded_size", 0), doc.size)
+
+        release_watch = (
+            self._td.watch_file(file_id, sample) if hasattr(self._td, "watch_file") else None
+        )
+        if release_watch is None:
+            self._td.progress_observer = sample
+        with self._td.policy._lock:
+            self._td.policy.download_ids.add(file_id)
+        try:
+            result = self._td.call(
+                {
+                    "@type": "downloadFile",
+                    "file_id": file_id,
+                    "priority": priority,
+                    "offset": 0,
+                    "limit": 0,
+                    "synchronous": True,
+                },
+                timeout=TIMEOUT,
+                **({"check": control.check} if control else {}),
             )
-            if release_watch is None:
-                self._td.progress_observer = sample
-            with self._td.policy._lock:
-                self._td.policy.download_ids.add(file_id)
-            try:
-                result = self._td.call(
-                    {
-                        "@type": "downloadFile",
-                        "file_id": file_id,
-                        "priority": priority,
-                        "offset": 0,
-                        "limit": 0,
-                        "synchronous": True,
-                    },
-                    timeout=TIMEOUT,
-                    **({"check": control.check} if control else {}),
-                )
-            except (VaultError, TimeoutError) as error:
-                if control and (
-                    isinstance(error, TimeoutError) or error.code in {"paused", "cancelled"}
-                ):
-                    self._cancel_file(
-                        {
-                            "@type": "cancelDownloadFile",
-                            "file_id": file_id,
-                            "only_if_pending": False,
-                        }
-                    )
-                raise
-            finally:
-                if release_watch is not None:
-                    release_watch()
-                with self._td.policy._lock:
-                    self._td.policy.download_ids.discard(file_id)
-            local = result.get("local", {})
-            if not local.get("is_downloading_completed") or not local.get("path"):
-                raise VaultError("network", "Download incompleto no TDLib.")
-            path = Path(local["path"])
-            if not path.is_file() or not path.resolve().is_relative_to(
-                (DATA_DIR / "tdlib_files").resolve()
+        except (VaultError, TimeoutError) as error:
+            if control and (
+                isinstance(error, TimeoutError) or error.code in {"paused", "cancelled"}
             ):
-                raise VaultError("forbidden", "Arquivo retornado fora do cache do TDLib.")
-            if control:
-                with path.open("rb") as source, dest.open("wb") as target:
-                    while block := source.read(CHUNK):
-                        control.check()
-                        target.write(block)
-            else:
-                shutil.copyfile(path, dest)
-            progress(doc.size, doc.size)
-            if not cached and local.get("can_be_deleted"):
-                self._td.call({"@type": "deleteFile", "file_id": file_id})
+                self._cancel_file(
+                    {
+                        "@type": "cancelDownloadFile",
+                        "file_id": file_id,
+                        "only_if_pending": False,
+                    }
+                )
+            raise
+        finally:
+            if release_watch is not None:
+                release_watch()
+            with self._td.policy._lock:
+                self._td.policy.download_ids.discard(file_id)
+        local = result.get("local", {})
+        if not local.get("is_downloading_completed") or not local.get("path"):
+            raise VaultError("network", "Download incompleto no TDLib.")
+        path = Path(local["path"])
+        if not path.is_file() or not path.resolve().is_relative_to(self._cache_dir.resolve()):
+            raise VaultError("forbidden", "Arquivo retornado fora do cache do TDLib.")
+        if source_manifest:
+            with path.open("rb") as source:
+                raw = source.read(doc.size + 1)
+            if len(raw) != doc.size:
+                raise VaultError("integrity", "Tamanho do manifesto recebido divergente.")
+            dest.write_bytes(raw)
+            return
+        if control:
+            with path.open("rb") as source, dest.open("wb") as target:
+                while block := source.read(CHUNK):
+                    control.check()
+                    target.write(block)
+        else:
+            shutil.copyfile(path, dest)
+        progress(doc.size, doc.size)
+        if not cached and local.get("can_be_deleted"):
+            self._td.call({"@type": "deleteFile", "file_id": file_id})
 
     def _history(
         self, control: TransferControl | None = None, deadline: float | None = None
@@ -784,7 +1128,6 @@ class TdlibTransport:
                 limit=100,
                 only_local=False,
             ).get("messages", [])
-            self._td.policy.allowed_files.clear()
             messages = [
                 msg
                 for msg in page
@@ -808,7 +1151,6 @@ class TdlibTransport:
         self, caption: str, control: TransferControl | None
     ) -> RemoteDocument | None:
         pending = False
-        rejected = False
         with self._operation(control):
             for message in self._history(control, monotonic() + PUBLICATION_TIMEOUT):
                 if message.get("content", {}).get("caption", {}).get("text") != caption:
@@ -819,12 +1161,9 @@ class TdlibTransport:
                     "@type"
                 ) == "messageSendingStatePending":
                     pending = True
-                if (message.get("sending_state") or {}).get("@type") == "messageSendingStateFailed":
-                    rejected = True
         if pending:
             raise VaultError("network", "O Telegram ainda processa o envio anterior.")
-        if rejected:
-            raise VaultError("send_rejected", "A TDLib registrou o envio como falho.")
+        # Uma falha visível pela legenda pode pertencer a uma tentativa anterior.
         return None
 
 
@@ -939,7 +1278,12 @@ def _open_channel(
         report=report,
         tdjson_path=tdjson_path,
     )
-    adapter = TdlibTransport(td, identity.chat_id, identity=identity if bind_identity else None)
+    adapter = TdlibTransport(
+        td,
+        identity.chat_id,
+        identity=identity if bind_identity else None,
+        cache_dir=profile.data_dir / "tdlib_files",
+    )
     try:
         with adapter._operation():
             _private_channel_group(adapter, require_owner=not test)

@@ -9,15 +9,17 @@ import time
 from pathlib import Path
 from threading import RLock
 
-from vaultgram.poc.events import parse_caption
+from vaultgram.poc.events import build_caption, parse_caption
 
-from .catalog import OPTIONAL_FIELDS, RECORD_FIELDS, Catalog, encode
+from .catalog import RECORD_FIELDS, Catalog, encode
 from .contracts import (
     MAX_VOLUME,
     Config,
     MessageRef,
     Progress,
     RemoteDocument,
+    TelegramDocument,
+    TelegramImportTransport,
     TransferControl,
     Transport,
     VaultError,
@@ -36,21 +38,61 @@ def valid_instant(value) -> bool:
     return value is None or (type(value) is int and abs(value) < 2**63)
 
 
+def copy_caption(namespace: str, node_id: str, index: int, key: str) -> str:
+    return "VG1 " + encode(
+        {"v": 1, "t": "copy", "ns": namespace, "u": node_id, "i": index, "h": key}
+    )
+
+
+def valid_copy_caption(caption: str, cap: dict, namespace: str) -> bool:
+    return (
+        cap.get("t") == "copy"
+        and cap.get("ns") == namespace
+        and isinstance(cap.get("u"), str)
+        and UUID.fullmatch(cap["u"]) is not None
+        and type(cap.get("i")) is int
+        and 0 <= cap["i"] < MAX_METADATA
+        and isinstance(cap.get("h"), str)
+        and HEX.fullmatch(cap["h"]) is not None
+        and caption == copy_caption(namespace, cap["u"], cap["i"], cap["h"])
+    )
+
+
+def volume_caption(manifest: dict, index: int) -> str:
+    if "import_key" in manifest:
+        return copy_caption(manifest["import_ns"], manifest["id"], index, manifest["import_key"])
+    return build_caption(
+        manifest["id"], index, len(manifest["volumes"]), manifest["volumes"][index]["sha256"]
+    )
+
+
 def validate_manifest(raw: dict, chat_id: int) -> None:
     if not isinstance(raw, dict) or raw.get("v") != 1 or raw.get("type") != "file":
         raise VaultError("integrity", "Versão ou tipo de manifesto inválido.")
     try:
         node_id, size, digest = raw["id"], raw["size"], raw["sha256"]
         limit, volumes = raw["volume_size"], raw["volumes"]
+        single = raw.get("storage") == "telegram"
+        imported = "import_key" in raw
         if not (
             UUID.fullmatch(node_id)
-            and HEX.fullmatch(digest)
+            and (digest is None if single else HEX.fullmatch(digest))
             and type(size) is int
-            and size >= 0
+            and 0 <= size < 2**63
             and type(limit) is int
             and 0 < limit <= MAX_VOLUME
             and isinstance(volumes, list)
-            and len(volumes) == (size + limit - 1) // limit
+            and len(volumes) == (1 if single else (size + limit - 1) // limit)
+            and ("storage" not in raw or (single and imported))
+            and (
+                not imported
+                or (
+                    HEX.fullmatch(raw["import_key"])
+                    and re.fullmatch(r"[a-z0-9_-]{1,40}", raw["import_ns"])
+                    and valid_instant(raw.get("telegram_date"))
+                    and (raw.get("telegram_date") is None or 0 < raw["telegram_date"] < 2**31)
+                )
+            )
         ):
             raise ValueError
         ids = set()
@@ -59,8 +101,8 @@ def validate_manifest(raw: dict, chat_id: int) -> None:
                 type(volume["i"]) is int
                 and volume["i"] == index
                 and type(volume["size"]) is int
-                and volume["size"] == min(limit, size - index * limit)
-                and HEX.fullmatch(volume["sha256"])
+                and volume["size"] == (size if single else min(limit, size - index * limit))
+                and (volume["sha256"] is None if single else HEX.fullmatch(volume["sha256"]))
                 and type(volume["chat"]) is int
                 and volume["chat"] == chat_id
                 and type(volume["msg"]) is int
@@ -76,6 +118,22 @@ def validate_manifest(raw: dict, chat_id: int) -> None:
                 raise ValueError
     except (KeyError, TypeError, ValueError):
         raise VaultError("integrity", "Estrutura do manifesto ou referência inválida.") from None
+
+
+def validate_file_record(record, manifest: dict, chat_id: int) -> None:
+    validate_manifest(manifest, chat_id)
+    if any(record[key] != manifest[key] for key in ("id", "size")):
+        raise VaultError("integrity", "Arquivo e manifesto divergentes.")
+    digest = record["sha256"]
+    integrity = dict(record).get("integrity")
+    if manifest.get("storage") == "telegram":
+        if not (
+            (digest is None and integrity == "unknown")
+            or (isinstance(digest, str) and HEX.fullmatch(digest) and integrity == "recorded")
+        ):
+            raise VaultError("integrity", "Estado do SHA-256 importado inválido.")
+    elif digest != manifest["sha256"] or integrity not in (None, "known"):
+        raise VaultError("integrity", "Hash do arquivo e manifesto divergentes.")
 
 
 class RemoteStore:
@@ -171,6 +229,11 @@ class RemoteStore:
         return doc
 
     def send(self, path: Path, caption: str, progress: Progress) -> RemoteDocument:
+        return self.call(
+            self.transport.send, path, caption, self.publication_control(caption, progress)
+        )
+
+    def publication_control(self, caption: str, progress: Progress) -> TransferControl:
         check = progress.check if isinstance(progress, TransferControl) else lambda: None
 
         def mark():
@@ -185,13 +248,42 @@ class RemoteStore:
             with self.catalog.transaction() as db:
                 db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
 
-        priority = getattr(progress, "priority", 16)
-        return self.call(
-            self.transport.send,
-            path,
-            caption,
-            TransferControl(progress, check, mark, reject, priority=priority),
+        return TransferControl(
+            progress, check, mark, reject, priority=getattr(progress, "priority", 16)
         )
+
+    def copy(
+        self,
+        transport: TelegramImportTransport,
+        volume: dict,
+        caption: str,
+        progress: Progress,
+        *,
+        reconcile: bool = False,
+    ) -> MessageRef | None:
+        ref = MessageRef(volume["chat"], volume["msg"], volume["uid"])
+        marker = "send:" + caption
+        with self.catalog.transaction() as db:
+            row = db.execute("SELECT value FROM meta WHERE key=?", (marker,)).fetchone()
+            if row is not None and row[0]:
+                return MessageRef(**json.loads(row[0]))
+            if row is None:
+                db.execute("INSERT INTO meta VALUES(?, '')", (marker,))
+        doc = self.find(caption, progress) if row is not None else None
+        if doc is None:
+            if reconcile:
+                return None
+            control = self.publication_control(caption, progress)
+            doc = self.call(
+                transport.copy_document, ref, volume["caption"], volume["size"], caption, control
+            )
+        copied = self.check(doc, caption, volume["size"])
+        if copied.unique_id != ref.unique_id or copied == ref:
+            raise VaultError("remote_identity", "A cópia não confirmou o documento esperado.")
+        with self.catalog.transaction() as db:
+            db.execute("UPDATE meta SET value=? WHERE key=?", (encode(vars(copied)), marker))
+            db.execute("DELETE FROM meta WHERE key=?", ("flight:" + caption,))
+        return copied
 
     def publish(
         self, kind: str, key: str, payload: dict, progress: Progress = ignore_progress
@@ -221,20 +313,37 @@ class RemoteStore:
         return ref
 
     def read(self, doc: RemoteDocument, cap: dict) -> dict:
+        self.check(doc, self.caption(cap["t"], cap["u"], cap["h"]), doc.size)
+        return self._read_metadata(
+            doc.size,
+            cap,
+            lambda path: self.call(
+                self.transport.download, doc.ref, doc.caption, path, ignore_progress
+            ),
+        )
+
+    def read_import_manifest(
+        self, transport: TelegramImportTransport, doc: TelegramDocument, cap: dict
+    ) -> dict:
+        return self._read_metadata(
+            doc.size, cap, lambda path: self.call(transport.read_import_manifest, doc, path)
+        )
+
+    @staticmethod
+    def _read_metadata(size: int | None, cap: dict, download) -> dict:
         if (
-            type(doc.size) is not int
-            or not 0 < doc.size <= MAX_METADATA
+            type(size) is not int
+            or not 0 < size <= MAX_METADATA
             or not isinstance(cap.get("h"), str)
             or not HEX.fullmatch(cap["h"])
         ):
             raise VaultError("integrity", "Documento de catálogo fora dos limites.")
-        self.check(doc, self.caption(cap["t"], cap["u"], cap["h"]), doc.size)
         with tempfile.TemporaryDirectory(prefix="vaultgram-meta-") as work:
             path = Path(work) / "metadata.json"
-            self.call(self.transport.download, doc.ref, doc.caption, path, ignore_progress)
+            download(path)
             with path.open("rb") as stream:
-                raw = stream.read(doc.size + 1)
-        if len(raw) != doc.size or hashlib.sha256(raw).hexdigest() != cap["h"]:
+                raw = stream.read(size + 1)
+        if len(raw) != size or hashlib.sha256(raw).hexdigest() != cap["h"]:
             raise VaultError("integrity", "Hash do catálogo remoto divergente.")
         try:
             value = json.loads(raw)
@@ -449,14 +558,16 @@ class RemoteStore:
             ids.add(node_id)
             record = dict(record)
             prepared.append(record)
-            for key in OPTIONAL_FIELDS:
+            for key in ("source_created_at", "source_modified_at", "telegram_message_at"):
                 if not valid_instant(record.get(key)):
                     raise VaultError("integrity", "Timestamp original inválido.")
             if record["kind"] == "file":
                 manifest = json.loads(record["manifest"])
-                validate_manifest(manifest, self.config.chat_id)
-                if any(record[key] != manifest[key] for key in ("id", "size", "sha256")):
-                    raise VaultError("integrity", "Arquivo e manifesto divergentes.")
+                validate_file_record(record, manifest, self.config.chat_id)
+                if (
+                    "import_key" in manifest and manifest["import_ns"] != self.config.namespace
+                ) or record.get("telegram_message_at") != manifest.get("telegram_date"):
+                    raise VaultError("integrity", "Origem do manifesto importado divergente.")
                 # O manifesto guarda os instantes originais: registros sem eles os herdam dele.
                 for key, field in (
                     ("src_created_ns", "source_created_at"),

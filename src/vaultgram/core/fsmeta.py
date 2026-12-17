@@ -94,13 +94,13 @@ def source_times(path: Path, st: os.stat_result) -> SourceTimes:
     return SourceTimes(birth_time_ns(path), st.st_mtime_ns)
 
 
-def restore_mtime(path: Path, modified_ns: int | None) -> bool:
+def restore_mtime(fd: int, modified_ns: int | None) -> bool:
     """Restaura só a modificação. Falhas não afetam um arquivo já íntegro."""
     if modified_ns is None:
         return False
     try:
-        st = os.stat(path, follow_symlinks=False)
-        os.utime(path, ns=(st.st_atime_ns, modified_ns), follow_symlinks=False)
+        st = os.fstat(fd)
+        os.utime(fd, ns=(st.st_atime_ns, modified_ns))
     except (OSError, OverflowError, ValueError):
         return False
     return True

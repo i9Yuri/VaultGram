@@ -14,6 +14,7 @@ from .contracts import (
     RemoteDocument,
     VaultError,
 )
+from .orphans import OrphanPlan, plan_orphans, require_no_remote_claim
 from .purge import PurgePlan, PurgeVolume, plan_purge
 from .remote import RemoteStore
 from .retention import require_expired
@@ -30,6 +31,11 @@ class PurgeStatus:
     error_code: str | None
     error_message: str | None
     automatic: bool = False
+    orphans: bool = False
+
+    @property
+    def blocks_catalog(self) -> bool:
+        return self.state in {"reserved", "tombstone"}
 
 
 # Antes do tombstone, falhas definitivas podem liberar a reserva sem perder itens.
@@ -41,6 +47,14 @@ class PurgeExecution:
         self.catalog = catalog
         self.remote = remote
         self.clock_ns = clock_ns
+        if remote.config.environment == "test":
+            # Lotes antigos em andamento podiam aceitar ausência antes da primeira tentativa.
+            with catalog.transaction() as db:
+                db.execute(
+                    "UPDATE purge_volume SET state='uncertain' "
+                    "WHERE state='done' AND server_ack=0 "
+                    "AND job_id IN (SELECT id FROM purge_job WHERE state='deleting')"
+                )
 
     def _transport(self) -> PurgeTransport:
         transport = self.remote.transport
@@ -63,6 +77,15 @@ class PurgeExecution:
             )
         return transport
 
+    def orphan_transport(self) -> PurgeTransport:
+        if self.remote.config.environment != "simulation" or isinstance(
+            self.remote.transport, AuthorizedPurgeTransport
+        ):
+            raise VaultError(
+                "purge_unsupported", "A limpeza de órfãos está disponível apenas em simulação."
+            )
+        return self._transport()
+
     @staticmethod
     def _job(db, job_id: int):
         row = db.execute("SELECT * FROM purge_job WHERE id=?", (job_id,)).fetchone()
@@ -72,6 +95,8 @@ class PurgeExecution:
 
     @staticmethod
     def _status(db, row) -> PurgeStatus:
+        plan = json.loads(row["plan"])
+        orphans = plan.get("kind") == "orphans"
         counts = dict(
             db.execute(
                 "SELECT state,count(*) FROM purge_volume WHERE job_id=? GROUP BY state",
@@ -81,18 +106,61 @@ class PurgeExecution:
         return PurgeStatus(
             row["id"],
             row["state"],
-            tuple(json.loads(row["plan"])["node_ids"]),
+            () if orphans else tuple(plan["node_ids"]),
             sum(counts.values()),
             counts.get("done", 0),
             counts.get("uncertain", 0),
             row["error_code"],
             row["error_message"],
             automatic=row["retention_checked_at_ns"] is not None,
+            orphans=orphans,
         )
 
     def status(self, job_id: int) -> PurgeStatus:
         with self.catalog.transaction() as db:
             return self._status(db, self._job(db, job_id))
+
+    def reserve_orphans(self, preview: OrphanPlan, *, confirm: bool) -> PurgeStatus:
+        if confirm is not True:
+            raise VaultError("confirmation_required", "Confirme a limpeza simulada de órfãos.")
+        self.orphan_transport()
+        config = self.remote.config
+        with self.catalog.transaction() as db:
+            self.catalog.require_purge_idle(db)
+            fresh = plan_orphans(db, config)
+            if (preview.chat_id, preview.namespace, preview.discardable) != (
+                fresh.chat_id,
+                fresh.namespace,
+                fresh.discardable,
+            ):
+                raise VaultError("purge_stale", "Os volumes descartáveis mudaram. Revise o plano.")
+            if fresh.issues or not fresh.discardable.volumes:
+                raise VaultError("purge_blocked", "Nenhum volume tem descarte comprovado.")
+            candidates = fresh.discardable.volumes
+            plan = {
+                "kind": "orphans",
+                "chat_id": config.chat_id,
+                "namespace": config.namespace,
+                "identity": asdict(config.identity),
+                "node_ids": sorted({node for vol in candidates for node in vol.node_ids}),
+                "candidates": [asdict(vol.proof) for vol in candidates],
+            }
+            # Não há objeto publicado a remover do catálogo. A reserva não exige tombstone.
+            job_id = db.execute(
+                "INSERT INTO purge_job(state,plan) VALUES('deleting',?)", (encode(plan),)
+            ).lastrowid
+            db.executemany(
+                "INSERT INTO purge_volume(job_id,message_id,state) VALUES(?,?,'pending')",
+                ((job_id, vol.message_id) for vol in candidates),
+            )
+            return self._status(db, self._job(db, job_id))
+
+    def _revalidate_orphan(self, job_id: int, volume: PurgeVolume) -> None:
+        require_no_remote_claim(self.remote, volume)
+        with self.catalog.transaction() as db:
+            fresh = plan_orphans(db, self.remote.config, exclude_job=job_id)
+        if fresh.issues or not any(item.proof == volume for item in fresh.discardable.volumes):
+            raise VaultError("purge_stale", "O descarte deste volume deixou de ser comprovado.")
 
     def operations(self) -> tuple[PurgeStatus, ...]:
         with self.catalog.transaction() as db:
@@ -128,7 +196,8 @@ class PurgeExecution:
                 "purge_blocked", "Selecione itens da lixeira com um plano sem impedimentos."
             )
         expected = encode(asdict(preview))
-        with self.catalog.mutation() as db:
+        with self.catalog.transaction() as db:
+            self.catalog.require_purge_idle(db)
             fresh = self._revalidate(db, expected, preview.selection)
             if retention_checked_at_ns is not None:
                 require_expired(db, min(retention_checked_at_ns, self.clock_ns()), fresh.node_ids)
@@ -158,12 +227,12 @@ class PurgeExecution:
         transport: PurgeTransport,
         volume: PurgeVolume,
         *,
-        uncertain: bool = False,
+        require_receipt: bool = False,
         acknowledged: bool = False,
     ) -> RemoteDocument | None:
         if volume.ref.chat_id != self.remote.config.chat_id:
             raise VaultError("remote_identity", "O volume pertence a outro canal.")
-        if uncertain and isinstance(transport, AuthorizedPurgeTransport):
+        if require_receipt and isinstance(transport, AuthorizedPurgeTransport):
             doc = self.remote.call(
                 lambda: transport.reconcile_document(
                     volume.ref.chat_id, volume.ref.message_id, acknowledged=acknowledged
@@ -200,19 +269,22 @@ class PurgeExecution:
         return seq
 
     def _confirm_tombstone(
-        self, job_id: int, seq: int, transport: PurgeTransport, node_ids
+        self, job_id: int, seq: int, transport: PurgeTransport, node_ids, *, confirmed: bool
     ) -> None:
-        self.remote.recover(max_sequence=seq)
         with self.catalog.transaction() as db:
-            row = db.execute("SELECT * FROM journal ORDER BY seq DESC LIMIT 1").fetchone()
+            head = db.execute("SELECT MAX(seq) FROM journal").fetchone()[0]
+            row = db.execute("SELECT * FROM journal WHERE seq=?", (seq,)).fetchone()
             if (
                 row is None
-                or row["seq"] != seq
+                or (not confirmed and head != seq)
                 or row["op"] != "purge"
                 or json.loads(row["payload"]) != {"nodes": [], "deleted": list(node_ids)}
             ):
                 raise VaultError("integrity", "Tombstone local do lote diverge do journal.")
-        self.remote.sync()
+        # Revisões posteriores do próprio catálogo podem existir após confirmar o tombstone.
+        self.remote.recover(max_sequence=head)
+        if not confirmed:
+            self.remote.sync()
         with self.catalog.transaction() as db:
             message_id = db.execute(
                 "SELECT remote_message_id FROM journal WHERE seq=?", (seq,)
@@ -235,9 +307,19 @@ class PurgeExecution:
         if self.remote.read(doc, cap) != payload:
             raise VaultError("integrity", "O tombstone remoto diverge da intenção local.")
         with self.catalog.transaction() as db:
-            db.execute("UPDATE purge_job SET state='deleting' WHERE id=?", (job_id,))
+            # O journal pode ter recuperado o ID após perder a resposta do envio.
+            db.execute(
+                "UPDATE meta SET value=? WHERE key=?",
+                (encode(asdict(doc.ref)), "send:" + doc.caption),
+            )
+            db.execute("DELETE FROM meta WHERE key=?", ("flight:" + doc.caption,))
+            if not confirmed:
+                db.execute("UPDATE purge_job SET state='deleting' WHERE id=?", (job_id,))
 
-    def _remove_volumes(self, job_id: int, transport: PurgeTransport, candidates: list) -> None:
+    def _remove_volumes(
+        self, job_id: int, transport: PurgeTransport, candidates: list, *, orphans: bool = False
+    ) -> None:
+        authorized = isinstance(transport, AuthorizedPurgeTransport)
         with self.catalog.transaction() as db:
             checkpoints = {
                 row["message_id"]: row
@@ -263,9 +345,11 @@ class PurgeExecution:
             doc = self._volume(
                 transport,
                 volume,
-                uncertain=checkpoint["state"] == "uncertain",
+                require_receipt=True,
                 acknowledged=bool(checkpoint["server_ack"]),
             )
+            if orphans:
+                self._revalidate_orphan(job_id, volume)
             if doc is not None:
                 with self.catalog.transaction() as db:
                     db.execute(
@@ -273,23 +357,28 @@ class PurgeExecution:
                         "WHERE job_id=? AND message_id=?",
                         (job_id, mid),
                     )
-                if isinstance(transport, AuthorizedPurgeTransport):
+                if authorized:
                     with transport._authorize_purge_volume(
                         doc, partial(self._acknowledge, job_id, mid)
                     ):
                         self.remote.call(transport.delete_document, doc)
                 else:
                     self.remote.call(transport.delete_document, doc)
-                if self._volume(transport, volume, uncertain=True) is not None:
+                if self._volume(transport, volume, require_receipt=True) is not None:
                     raise VaultError(
                         "delete_unconfirmed",
                         "A mensagem ainda existe após a tentativa de exclusão.",
                     )
             with self.catalog.transaction() as db:
-                db.execute(
-                    "UPDATE purge_volume SET state='done' WHERE job_id=? AND message_id=?",
-                    (job_id, mid),
-                )
+                completed = db.execute(
+                    "UPDATE purge_volume SET state='done' WHERE job_id=? AND message_id=? "
+                    "AND (server_ack=1 OR NOT ?)",
+                    (job_id, mid, authorized),
+                ).rowcount
+                if not completed:
+                    raise VaultError(
+                        "delete_unconfirmed", "O recibo da exclusão ainda não foi gravado."
+                    )
         with self.catalog.transaction() as db:
             completed = db.execute(
                 "UPDATE purge_job SET state='done',error_code=NULL,error_message=NULL WHERE id=? "
@@ -310,25 +399,35 @@ class PurgeExecution:
             )
 
     def run(self, job_id: int) -> PurgeStatus:
-        transport = self._transport()
         with self.catalog.transaction() as db:
             row = self._job(db, job_id)
-            if row["state"] in ("done", "rejected"):
-                return self._status(db, row)
-        try:
             plan = json.loads(row["plan"])
+        orphans = plan.get("kind") == "orphans"
+        transport = self.orphan_transport() if orphans else self._transport()
+        if row["state"] in ("done", "rejected"):
+            return self.status(job_id)
+        try:
             if (plan["chat_id"], plan["namespace"]) != (
                 self.remote.config.chat_id,
                 self.remote.config.namespace,
             ):
                 raise VaultError("remote_identity", "O lote pertence a outro armazenamento.")
-            node_ids = tuple(plan["node_ids"])
-            seq = row["tombstone_seq"]
-            if row["state"] == "reserved":
-                selection = None if plan["selection"] is None else tuple(plan["selection"])
-                seq = self._stage_tombstone(row, transport, selection)
-            self._confirm_tombstone(job_id, seq, transport, node_ids)
-            self._remove_volumes(job_id, transport, plan["candidates"])
+            if orphans:
+                if plan["identity"] != asdict(self.remote.config.identity):
+                    raise VaultError("remote_identity", "O lote pertence a outro armazenamento.")
+                with self.catalog.transaction() as db:
+                    head = db.execute("SELECT COALESCE(MAX(seq),0) FROM journal").fetchone()[0]
+                self.remote.recover(max_sequence=head)
+            else:
+                node_ids = tuple(plan["node_ids"])
+                seq = row["tombstone_seq"]
+                if row["state"] == "reserved":
+                    selection = None if plan["selection"] is None else tuple(plan["selection"])
+                    seq = self._stage_tombstone(row, transport, selection)
+                self._confirm_tombstone(
+                    job_id, seq, transport, node_ids, confirmed=row["state"] == "deleting"
+                )
+            self._remove_volumes(job_id, transport, plan["candidates"], orphans=orphans)
         except VaultError as error:
             self._error(job_id, error)
         except OSError:
@@ -341,11 +440,17 @@ class PurgeExecution:
     def _error(self, job_id: int, error: VaultError) -> None:
         with self.catalog.transaction() as db:
             row = self._job(db, job_id)
-            state = (
-                "rejected"
-                if row["state"] == "reserved" and error.code in _REJECTABLE
-                else row["state"]
+            untouched_orphans = (
+                json.loads(row["plan"]).get("kind") == "orphans"
+                and not db.execute(
+                    "SELECT 1 FROM purge_volume WHERE job_id=? AND state!='pending'", (job_id,)
+                ).fetchone()
             )
+            reject = (row["state"] == "reserved" and error.code in _REJECTABLE) or (
+                untouched_orphans
+                and error.code in _REJECTABLE | {"orphan_scope", "orphan_protected"}
+            )
+            state = "rejected" if reject else row["state"]
             db.execute(
                 "UPDATE purge_job SET state=?,error_code=?,error_message=? WHERE id=?",
                 (state, error.code, str(error), job_id),

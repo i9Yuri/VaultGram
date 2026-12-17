@@ -5,6 +5,12 @@ App desktop pessoal (Nobara/KDE, uso local e privado, não comercial) que usa a 
 
 Evolução futura de escopo (não implementada ainda): suporte multiplataforma para Linux, Windows e Android, com instalação autocontida e configuração inicial guiada.
 
+## Consolidação do desktop (25.3, 2026-12-17)
+
+- Base publicada: `0c4887d687a1cff5765d0949b59577425056f9a7`. Este checkpoint reúne a integridade de uploads retomados e destinos de download, a manutenção persistente de órfãos em simulação, a importação pelo Telegram sem reupload e a interface VaultGram Navy com acabamento responsivo.
+- **361 testes aprovados** com `QT_QPA_PLATFORM=offscreen`. `ruff check`, `ruff format --check`, `git diff --check -- .` e `--check-ui` passaram. O acabamento foi inspecionado com dados simulados em 990 × 640, 1100 × 680, 1366 × 768 e 1920 × 1080.
+- O checkpoint foi validado com simulação e stubs, sem usar o Telegram real ou o banco operacional. O desktop mantém a exclusão física desabilitada. A importação e os fluxos de produção ainda aguardam validação operacional em ambiente controlado.
+
 ## Estado real (Fase 1.2 concluída, 2026-12-14)
 Prova de conceito **100% validada** na conta real, usando `libtdjson.so.1.8.72` oficial compilada do commit `13dc0eb1222c037858df722cb0141ec436bb23b2` (pacote `tdjson` de terceiros desinstalado).
 
@@ -65,6 +71,9 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 - **Execução persistente em simulação (20.2).** A migração 7 guarda a intenção, o tombstone e checkpoints por mensagem. `start_purge` exige confirmação explícita, revalida e reserva um lote. `run_purge` reconcilia o journal, revalida novamente antes do tombstone e verifica a publicação pelo conteúdo e SHA-256. O lote exclui só candidatos confirmados, no canal autorizado. Cada remoção registra incerteza antes da chamada e exige consulta objetiva de ausência para concluir. `purge_status` e `purge_operations` expõem progresso e erros após reinício.
 - A reserva impede mutações, a fila normal e expressa e publicações concorrentes no mesmo banco. Metadados de recuperação e volumes compartilhados ficam preservados. Mantém-se o contrato de escritor único por namespace. A interface segue pendente.
 
+## Disponibilidade durante exclusão pendente (23.1, 2026-12-16)
+- A confirmação durável do tombstone libera alterações independentes, a fila, sincronização e snapshots. Outro lote, remoção lógica e importação de revisões continuam bloqueados até concluir a exclusão. Na retomada, o executor verifica o tombstone por sua revisão original e exige recibo durável para confirmar a ausência de volumes pela TDLib.
+
 ## Integração da exclusão com a TDLib (20.3a, 2026-12-16)
 - No perfil privado VaultGram Test, uma sessão com opt-in explícito pode consultar um ID final via `getMessages` e remover só o volume autorizado pelo executor. A política exige identidade exata, confirmação de permissão para todos e `deleteMessages` individual com `revoke=true`. O padrão mantém essa capacidade desabilitada.
 - A migração 8 grava o recibo positivo da TDLib por mensagem. Uma ausência isolada depois de tentativa incerta, inclusive após reinício, não confirma a remoção. A TDLib 1.8.72 pode reaplicar a exclusão otimista pelo binlog. Uma nova presença permite revalidar e tentar de novo. Stubs e transporte simulado cobrem a integração. A validação na conta real segue pendente.
@@ -83,6 +92,42 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 
 ## Contagem regressiva da lixeira (21.2, 2026-12-16)
 - Lista, grade e detalhes exibem os prazos do núcleo, com tooltip UTC e estados de vencimento, impedimento e exclusão pendente. O controller lê o plano dos itens vencidos no worker local. O polling existente atualiza a apresentação. A interface indica quando a exclusão automática está desabilitada.
+
+## Consolidação das regressões (23.5, 2026-12-16)
+
+**Resultado consolidado:** 348 testes passaram com `QT_QPA_PLATFORM=offscreen` em ambiente isolado. A abertura simulada passou em 1366 × 768. `ruff check`, `ruff format --check` e `git diff --check -- .` passaram. A execução não revelou regressões que exigissem alterações no código.
+
+Limites operacionais atuais:
+
+- A execução real de exclusões segue desabilitada no desktop. Um tombstone sem confirmação bloqueia a fila e as mutações. Depois do tombstone confirmado, volumes sem prova de ausência permanecem pendentes e o trabalho independente pode prosseguir.
+- A limpeza de órfãos é manual e executável em simulação. Depende de histórico suficiente, canal dedicado e escritor único. Metadados de outro namespace ou referência inconclusiva impedem a remoção. O perfil de produção ainda aguarda validação operacional controlada.
+- Uploads legados com evidência apenas parcial exigem novo enfileiramento. Publicações ambíguas aguardam prova da tentativa. Downloads dependem de descritores, `/proc/self/fd` e hard links no Linux. Windows segue pendente. Um diretório aberto pode ser movido pelo sistema entre verificações.
+
+Validação manual futura, em armazenamento de teste descartável e com dados sintéticos:
+
+- [ ] Exercitar provisionamento e recuperação do catálogo, troca de perfil e isolamento dos caches e catálogos com escritor único.
+- [ ] Interromper e retomar upload multivolume após reiniciar em Btrfs. Verificar SHA-256 e referências. Exercitar faixa expressa e cancelamento independente, inclusive com dois downloads do mesmo documento.
+- [ ] Em KDE/Wayland, testar downloads individual e recursivo com conflito, substituição do destino, reinicialização, SHA-256 e restauração de `mtime`.
+- [ ] Exercer os fluxos não destrutivos de lixeira e inventário em canal privado de teste. Reservar qualquer ensaio de exclusão real para validação futura autorizada em canal descartável. Conferir tombstone, recibo, retomada e preservação de volumes referenciados.
+
+## Importação do Telegram (24, 2026-12-16)
+
+- **Novo → Importar do Telegram** abre uma origem explícita por `@usuário` público ou ID conhecido, com lista paginada, busca, seleção múltipla, pasta virtual e confirmação. A fila do perfil ativo copia os documentos na TDLib e mostra progresso e falhas na central de transferências.
+- A migração 12 persiste o plano e a integridade. Cópias, manifestos e journal preservam referências finais ao canal dedicado. Uma legenda por item e os recibos da fila permitem retomar sem repetir uma publicação incerta. O núcleo valida manifestos v1 de conjuntos, copia só os volumes referenciados e preserva seus hashes. O payload dos documentos permanece no Telegram.
+- Documentos avulsos mantêm SHA-256 desconhecido até a primeira leitura completa. O catálogo e o journal registram o hash inicial separadamente da verificação em downloads seguintes. A data da mensagem fica separada dos timestamps originais. Proteções do Telegram e bloqueios de exclusão física seguem aplicados.
+- Fluxo documentado na TDLib 1.8.72 e exercitado com stubs e transporte simulado. A suíte offscreen passou com 358 testes, incluindo 10 novos. Ruff e `git diff --check -- .` passaram. Origens restritas, documentos sem tamanho confirmado e manifestos legados da PoC ficam fora do fluxo. [Contrato de importação](docs/CORE_API.md#importação-do-telegram)
+
+## Limpeza de volumes órfãos (23.4, 2026-12-16)
+- A manutenção em Configurações consulta o inventário local e, em simulação habilitada, pede confirmação explícita. Usa a reserva e os checkpoints do executor existente, sem tombstone. Cada candidato exige nova prova local e verificação dos metadados remotos. Namespace adicional no mesmo canal impede o lote.
+- A retomada preserva confirmações incertas e permite operações independentes entre tentativas. Perfis TDLib de teste e produção têm apenas consulta, sem limpeza automática.
+
+## Destinos de download (23.3, 2026-12-16)
+- A migração 11 vincula downloads ao diretório pai e ao parcial privado. Criação recursiva, montagem e publicação usam descritores no Linux. A publicação usa o mesmo arquivo já verificado e restaura o `mtime` antes do link. Retomadas preservam o prefixo SHA-256 válido e a fila rejeita substituições detectadas no caminho.
+
+## Integridade de transferências e retomada (23.2, 2026-12-16)
+- A migração 10 guarda SHA-256 da origem e hashes por volume antes de publicar. O worker revalida a origem se o `ctime` mudar, compara os bytes preparados com os hashes e preserva referências confirmadas. Envios legados com hashes parciais e sem impressão digital integral exigem novo enfileiramento.
+- Com todos os volumes confirmados, o manifesto preparado permite terminar a publicação e gravar o journal mesmo após perder acesso à origem. Falha antiga com a mesma legenda mantém a publicação incerta.
+- A TDLib mantém operações em arquivos distintos concorrentes. Downloads do mesmo `file_id` coordenam cancelamento e uso do cache. O histórico preserva autorizações ativas e os downloads usam o cache do perfil aberto.
 
 ## Configuração e isolamento de produção (22.1, 2026-12-16)
 - `StorageIdentity` centraliza ambiente, canal, namespace e versão do protocolo. O SQLite vincula catálogo, fila, checkpoints e lotes à identidade completa. A tupla legada com três campos é promovida à versão 1 quando coincide com o perfil solicitado.
@@ -105,6 +150,12 @@ Bug corrigido na validação final: `inputMessageDocument.document` na TDLib 1.8
 - A espera pelo ID final de uma publicação podia manter o worker e o lock da TDLib por até uma hora, inclusive após o reenvio de trabalho recuperado. Um volume com todos os bytes transmitidos ainda podia ter zero confirmações.
 - O SQLite registra o envio antes da publicação. Na reabertura, a fila reconcilia os trabalhos interrompidos por legenda no VaultGram Test e reaproveita IDs finais confirmados. Ausência no histórico mantém o envio em tentativa posterior e libera os outros trabalhos. A busca e as esperas pela confirmação são limitadas a 20 s por operação. Bancos anteriores preservam o catálogo, a sessão e os volumes confirmados.
 - Validação simulada com 110 testes aprovados, incluindo os 107 anteriores. Para validar a recuperação real, feche a instância em execução e reabra com `./scripts/run.sh`. Preserve o SQLite e a sessão existentes.
+
+## Identidade visual VaultGram Navy (25.1)
+- A paleta oficial é fixa nos widgets Qt, inclusive em instalações com uma preferência de tema antiga. Os tokens ficam em `src/vaultgram/ui/theme.py`. A especificação de cores para reutilização em outros ambientes está em [Desktop](docs/DESKTOP.md#identidade-visual-vaultgram-navy).
+
+## Acabamento da interface desktop (25.2)
+- A barra de arquivos separa ações e visualização quando a largura disponível diminui, inclusive com os detalhes abertos. A central e o painel de transferências preservam espaço para ações e progresso. Nomes longos em seletores, listas e no painel usam dicas com o valor completo.
 
 ## Ajustes visuais pontuais
 - O estado vazio calcula a altura do texto auxiliar na largura efetiva do layout. Os seletores usam a mesma paleta dos botões e seta vetorial. Os títulos de pasta quebram linha, e os breadcrumbs visíveis só abreviam quando o espaço real é insuficiente.

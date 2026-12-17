@@ -21,6 +21,7 @@ class StoragePanel(QWidget):
     recover = Signal(object)
     resume = Signal()
     switch = Signal(str)
+    maintenance = Signal()
 
     def __init__(self):
         super().__init__()
@@ -37,7 +38,14 @@ class StoragePanel(QWidget):
         self.find_button = button("Procurar por ID…", self.discover.emit)
         self.resume_button = button("Retomar configuração…", self.resume.emit)
         self.switch_button = button("Usar produção…", self._emit_switch)
+        self.maintenance_button = button("Verificar volumes órfãos…", self.maintenance.emit)
+        self.maintenance_button.setEnabled(False)
         self.candidates = QComboBox()
+        self.candidates.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.candidates.setMinimumContentsLength(18)
+        self.candidates.currentTextChanged.connect(self.candidates.setToolTip)
         self.candidates.setAccessibleName("Armazenamentos encontrados")
         self.candidates.currentIndexChanged.connect(self._selection)
         self.recover_button = button("Recuperar selecionado…", self._emit_recover)
@@ -55,6 +63,9 @@ class StoragePanel(QWidget):
         line.addStretch()
         layout.addLayout(line)
         line = row(self.resume_button, self.switch_button)
+        line.addStretch()
+        layout.addLayout(line)
+        line = row(self.maintenance_button)
         line.addStretch()
         layout.addLayout(line)
         self.update_storage(None, "test", None, None, "", available=False, busy=False)

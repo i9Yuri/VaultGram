@@ -13,10 +13,11 @@ from PySide6.QtCore import (
     QSortFilterProxyModel,
     Qt,
 )
-from PySide6.QtGui import QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate, QStyleOptionProgressBar
 
 from .icons import icon
+from .theme import NAVY
 
 INTERNAL_MIME = "application/x-vaultgram-nodes"
 
@@ -44,16 +45,24 @@ ERRORS = {
     "integrity": "Falha de integridade",
     "remote_missing": "Volume remoto ausente",
     "source_changed": "O arquivo de origem foi modificado, substituído ou movido",
+    "source_unverified": "Envio antigo sem verificação integral. Cancele-o e enfileire o arquivo novamente.",
     "destination_exists": "Já existe um arquivo no destino",
     "destination_busy": "Destino já está na fila",
     "destination_conflict": "Há itens com o mesmo caminho de destino",
     "invalid_destination": "O destino precisa ser um diretório existente",
-    "unsafe_destination": "O destino contém link simbólico ou saiu da pasta escolhida",
+    "unsafe_destination": "A pasta de destino mudou ou contém um link simbólico",
     "remote_identity": "Referência remota divergente",
+    "import_protected": "O Telegram protegeu ou restringiu a cópia deste documento",
+    "import_source": "Conversa de origem indisponível para importação",
+    "import_protocol": "O conjunto exige um manifesto VaultGram válido",
+    "import_size": "O Telegram não informou o tamanho do documento",
+    "invalid_name": "O nome do documento é inválido para o catálogo",
+    "name_conflict": "Nome em conflito na pasta de destino",
     "forbidden": "Operação negada",
     "auth_required": "Sessão indisponível",
     "transport": "Operação recusada pelo Telegram",
 }
+DIRECTIONS = {"up": "Envio", "down": "Download", "import": "Importação"}
 
 
 def human_bytes(value: float | None) -> str:
@@ -250,6 +259,8 @@ class FileModel(QAbstractTableModel):
                 return expiry[0]
             if expiry and role == Qt.ItemDataRole.ToolTipRole:
                 return expiry[1]
+            if expiry and expiry[2] and role == Qt.ItemDataRole.ForegroundRole:
+                return QColor(NAVY["warning"])
             if expiry and expiry[2] and role == Qt.ItemDataRole.FontRole:
                 font = QFont()
                 font.setBold(True)
@@ -276,7 +287,7 @@ class FileModel(QAbstractTableModel):
             )[column]
         if role == Qt.ItemDataRole.DecorationRole and column == 0:
             glyph = file_icon(node)
-            return icon(glyph, "#73afe9" if glyph == "folder" else "#739abf")
+            return icon(glyph, NAVY["accent"] if glyph == "folder" else NAVY["muted"])
         if role == Qt.ItemDataRole.ToolTipRole:
             if column == 3 and node.kind == "file" and not node.source_modified_at:
                 return "Data de modificação original desconhecida"
@@ -386,6 +397,7 @@ class TransferModel(QAbstractTableModel):
                     "reconciling": "Aguardando confirmação…",
                     "resuming_auto": "Retomada automaticamente…",
                     "confirming_volume": "Confirmando envio…",
+                    "copying": "Copiando no Telegram…",
                     "publishing_manifest": "Publicando manifesto…",
                     "updating_catalog": "Atualizando catálogo…",
                     "verifying_sha256": "Verificando SHA-256…",
@@ -400,7 +412,7 @@ class TransferModel(QAbstractTableModel):
                 )
             return (
                 status.name,
-                "Envio" if status.direction == "up" else "Download",
+                DIRECTIONS[status.direction],
                 state,
                 progress_text,
                 f"{status.volumes_done} / {status.total_volumes}",
@@ -412,7 +424,7 @@ class TransferModel(QAbstractTableModel):
         if role == PROGRESS and column == 3:
             return -1 if indeterminate else pct_int
         if role == Qt.ItemDataRole.DecorationRole and column == 0:
-            return icon("upload" if status.direction == "up" else "download", "#739abf")
+            return icon("upload" if status.direction != "down" else "download", NAVY["accent"])
         if role == Qt.ItemDataRole.ToolTipRole:
             return self.data(index, DISPLAY)
         return None
@@ -441,7 +453,11 @@ class TransferProgressDelegate(QStyledItemDelegate):
 
         bar = QStyleOptionProgressBar()
         bar.state = option.state
-        bar.palette = option.palette
+        progress_palette = QPalette(option.palette)
+        fill = QColor(NAVY["progress"])
+        progress_palette.setColor(QPalette.ColorRole.Highlight, fill)
+        progress_palette.setColor(QPalette.ColorRole.Accent, fill)
+        bar.palette = progress_palette
         bar.rect = bar_rect
         progress = index.data(PROGRESS)
         if progress == -1:

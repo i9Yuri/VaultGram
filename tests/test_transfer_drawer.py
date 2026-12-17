@@ -241,6 +241,7 @@ def test_drawer_row_name_uses_available_width_and_elides_only_when_needed(app):
 
         # Nome muito longo trunca com reticências mantendo tooltip completo
         long_name = "arquivo_extremamente_longo_" * 6 + ".tar.zst"
+        long_stage = "Aguardando confirmação da publicação no Telegram " * 5
         row.update_status(
             TransferStatus(
                 id=1,
@@ -258,12 +259,17 @@ def test_drawer_row_name_uses_available_width_and_elides_only_when_needed(app):
                 average_speed=10.0,
                 eta=5.0,
                 stage="uploading_volume",
-                stage_detail="Enviando volume 1 de 1",
+                stage_detail=long_stage,
                 stage_determinate=True,
             )
         )
         app.processEvents()
         assert row.name.toolTip() == long_name
         assert "…" in row.name.text()
+        assert row.stage.toolTip() == long_stage
+        assert "…" in row.stage.text()
+        assert row.geometry().contains(
+            row.cancel_button.mapTo(drawer.list_container, row.cancel_button.rect().bottomRight())
+        )
     finally:
         drawer.close()

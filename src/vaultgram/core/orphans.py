@@ -1,6 +1,7 @@
 """Inventário local de volumes, sem consulta ou mutação remota."""
 
 import json
+import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ from .purge import (
     _require_storage_identity,
     _stored_ref,
 )
-from .remote import HEX, UUID
+from .remote import HEX, UUID, RemoteStore, valid_copy_caption, validate_manifest
 from .transfers import ACTIVE
 
 Category = Literal["used", "recoverable", "discardable", "uncertain"]
@@ -56,12 +57,12 @@ class OrphanPlan:
 
 @dataclass
 class _Evidence:
-    identities: set[tuple[MessageRef, int, str]] = field(default_factory=set)
+    identities: set[tuple[MessageRef, int, str | None]] = field(default_factory=set)
     owners: set[str] = field(default_factory=set)
     checkpoints: list[tuple[str, int]] = field(default_factory=list)
     claims: set[str] = field(default_factory=set)
 
-    def add(self, ref: MessageRef, size: int, digest: str, owner: str, source: str) -> None:
+    def add(self, ref: MessageRef, size: int, digest: str | None, owner: str, source: str) -> None:
         self.identities.add((ref, size, digest))
         self.owners.add(owner)
         self.claims.add(source)
@@ -119,8 +120,10 @@ def _journal_claims(db, chat_id, inventory, issues):
             issues.add(PurgeBlocker("invalid_journal_history"))
 
 
-def _purge_claims(db, config, inventory, issues):
+def _purge_claims(db, config, inventory, issues, *, exclude_job):
     for job in db.execute("SELECT id,plan FROM purge_job WHERE state!='rejected'"):
+        if job["id"] == exclude_job:
+            continue
         try:
             plan = json.loads(job["plan"])
             if (plan["chat_id"], plan["namespace"]) != (config.chat_id, config.namespace):
@@ -155,7 +158,11 @@ def _purge_claims(db, config, inventory, issues):
                     or ref.message_id in claims
                 ):
                     raise ValueError
-                source = "confirmed_absence" if states[ref.message_id] == "done" else "purge"
+                source = "purge"
+                if states[ref.message_id] == "done":
+                    source = (
+                        "orphan_absence" if plan.get("kind") == "orphans" else "confirmed_absence"
+                    )
                 claims[ref.message_id] = (ref, size, digest, owner, source)
             if claims.keys() != states.keys():
                 raise ValueError
@@ -170,7 +177,10 @@ def _publications(db, config, nodes, issues):
     published = set()
     for (key,) in db.execute("SELECT key FROM meta WHERE key GLOB 'send:*' AND value!=''"):
         try:
-            cap = parse_caption(key[5:]) or {}
+            caption = key[5:]
+            cap = parse_caption(caption) or {}
+            if valid_copy_caption(caption, cap, config.namespace):
+                continue
             if (
                 cap.get("ns") != config.namespace
                 or cap.get("t") not in ("manifest", "ops", "snapshot", "storage")
@@ -238,6 +248,15 @@ def _classification(evidence, mid, cancelled, retryable, protected, uncertain, p
         return item("uncertain", "reference_conflict")
     if mid in protected:
         return item("uncertain", "recovery_metadata")
+    if "orphan_absence" in claims:
+        if (
+            claims <= {"orphan_absence", "checkpoint"}
+            and len(owners) == 1
+            and len(evidence.checkpoints) <= 1
+            and not evidence.owners & (retryable | uncertain | published)
+        ):
+            return None
+        return item("uncertain", "confirmed_absence_conflict")
     if "confirmed_absence" in claims:
         if claims & {"catalog", "checkpoint", "purge"}:
             return item("uncertain", "confirmed_absence_conflict")
@@ -254,14 +273,17 @@ def _classification(evidence, mid, cancelled, retryable, protected, uncertain, p
         owner, index = evidence.checkpoints[0]
         if (count := cancelled.get(owner)) is not None:
             actual_ref, recorded_size, digest = next(iter(identities))
-            proof = PurgeVolume(
-                actual_ref, build_caption(owner, index, count, digest), recorded_size, digest
-            )
-            return item("discardable", "confirmed_cancel", proof)
+            if digest is not None:
+                proof = PurgeVolume(
+                    actual_ref, build_caption(owner, index, count, digest), recorded_size, digest
+                )
+                return item("discardable", "confirmed_cancel", proof)
     return item("uncertain", "ownership_or_state_unknown")
 
 
-def plan_orphans(db: sqlite3.Connection, config: Config) -> OrphanPlan:
+def plan_orphans(
+    db: sqlite3.Connection, config: Config, *, exclude_job: int | None = None
+) -> OrphanPlan:
     """Classifica evidência de um snapshot SQLite do armazenamento autorizado."""
     _require_storage_identity(db, config)
     issues: set[PurgeBlocker] = set()
@@ -271,7 +293,7 @@ def plan_orphans(db: sqlite3.Connection, config: Config) -> OrphanPlan:
         if node["kind"] == "file":
             _manifest_claims(node, "catalog", config.chat_id, inventory, issues)
     _journal_claims(db, config.chat_id, inventory, issues)
-    _purge_claims(db, config, inventory, issues)
+    _purge_claims(db, config, inventory, issues, exclude_job=exclude_job)
     protected, uncertain, published = _publications(db, config, nodes, issues)
 
     transfers = defaultdict(list)
@@ -365,3 +387,63 @@ def plan_orphans(db: sqlite3.Connection, config: Config) -> OrphanPlan:
             )
         ),
     )
+
+
+def require_no_remote_claim(remote: RemoteStore, volume: PurgeVolume) -> None:
+    """Conservador para legendas v1 de volumes, que ainda não carregam o namespace."""
+    identity = remote.config.identity
+    try:
+        for doc in remote.call(lambda: list(remote.transport.documents())):
+            cap = parse_caption(doc.caption)
+            if cap is None and not re.match(r"^VG[0-9]+ ", doc.caption):
+                continue
+            if cap is None:
+                raise ValueError
+            remote.check(doc, doc.caption, doc.size)
+            if "i" in cap and "ns" not in cap and "t" not in cap:
+                if not (
+                    UUID.fullmatch(cap["u"])
+                    and HEX.fullmatch(cap["h"])
+                    and type(cap["i"]) is int
+                    and type(cap["n"]) is int
+                    and 0 <= cap["i"] < cap["n"]
+                    and doc.caption == build_caption(cap["u"], cap["i"], cap["n"], cap["h"])
+                ):
+                    raise ValueError
+                continue
+            if cap.get("ns") != identity.namespace:
+                raise VaultError("orphan_scope", "O canal contém metadados de outro namespace.")
+            if valid_copy_caption(doc.caption, cap, identity.namespace):
+                if doc.ref.message_id == volume.ref.message_id:
+                    raise VaultError("orphan_protected", "O documento pertence a uma importação.")
+                continue
+            kind = cap["t"]
+            if kind not in {"manifest", "snapshot", "ops", "storage"}:
+                raise ValueError
+            payload = remote.read(doc, cap)
+            if kind == "storage":
+                if payload.get("identity") != vars(identity):
+                    raise VaultError("orphan_scope", "A identidade remota diverge do perfil.")
+                continue
+            if kind == "manifest":
+                validate_manifest(payload, identity.chat_id)
+                manifests = [payload]
+            else:
+                if not isinstance(payload["nodes"], list):
+                    raise ValueError
+                manifests = []
+                for node in payload["nodes"]:
+                    if node["state"] != "ready" or node["kind"] not in {"file", "folder"}:
+                        raise ValueError
+                    if node["kind"] == "file":
+                        manifests.append(_node_manifest(node, identity.chat_id))
+            if any(
+                item["msg"] == volume.ref.message_id
+                for manifest in manifests
+                for item in manifest["volumes"]
+            ):
+                raise VaultError("orphan_protected", "O volume ainda tem uma referência remota.")
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise VaultError(
+            "integrity", "Os metadados remotos não permitem comprovar o descarte."
+        ) from None

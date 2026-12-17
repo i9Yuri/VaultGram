@@ -18,7 +18,7 @@ jobs:
     name: AppImage Linux x86_64
     concurrency:
       group: distribution-linux-${{ github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-22.04
     timeout-minutes: 55

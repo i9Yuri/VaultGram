@@ -328,7 +328,7 @@ def test_windows_native_desktop_startup_and_shutdown():
     src = str(Path(__file__).resolve().parents[1] / "src")
     output = subprocess.run(
         [sys.executable, "-m", "vaultgram", "--check-ui"],
-        env={**os.environ, "PYTHONPATH": src},
+        env={**os.environ, "PYTHONPATH": src, "PYTHONIOENCODING": "utf-8"},
         capture_output=True,
         check=True,
         timeout=30,

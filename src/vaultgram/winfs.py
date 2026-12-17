@@ -33,6 +33,7 @@ SYNC = 0x100000
 ATTRIBUTES = 0x80
 TRAVERSE = 0x20
 SHARE_READ = 1
+SHARE_WRITE = 2
 SHARE_ALL = 7
 DIRECTORY = 1
 NON_DIRECTORY = 0x40
@@ -252,7 +253,11 @@ def directory(path_or_parts, *, root=None, missing=False, cleanup=False):
             if cleanup and index == len(parts) - 1:
                 rights |= DELETE
             try:
-                root = stack.enter_context(child(root, name, rights=rights))
+                # O NTFS reabre o diretório com escrita ao publicar um hard link.
+                # Sem FILE_SHARE_DELETE, a renomeação continua bloqueada.
+                root = stack.enter_context(
+                    child(root, name, rights=rights, share=SHARE_READ | SHARE_WRITE)
+                )
                 if not _file_times(root).attributes & DIR_ATTRIBUTE:
                     raise c.WinError(267)  # ERROR_DIRECTORY
             except FileNotFoundError:
@@ -297,13 +302,13 @@ def entry(parent, name):
 
 
 @cache
-def _sid():
+def _sid(token_info_class=1):
     token, count = H(), D()
     _check(_open_token(_current_process(), 8, c.byref(token)))
     try:
-        _token_info(token, 1, None, 0, c.byref(count))
+        _token_info(token, token_info_class, None, 0, c.byref(count))
         data = c.create_string_buffer(count.value)
-        _check(_token_info(token, 1, data, count, c.byref(count)))
+        _check(_token_info(token, token_info_class, data, count, c.byref(count)))
         sid = P.from_buffer(data)
         string = w.LPWSTR()
         _check(_sid_string(sid, c.byref(string)))
@@ -316,10 +321,10 @@ def _sid():
 
 
 @contextmanager
-def private_descriptor():
+def private_descriptor(*, owner=None):
     sid = _sid()
     descriptor = P()
-    sddl = f"O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
+    sddl = f"O:{owner or sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
     _check(_make_sd(sddl, 1, c.byref(descriptor), None))
     try:
         yield descriptor
@@ -359,13 +364,22 @@ def _private_acl(handle, *, inherited_flags=None):
             a, b, defaulted = P(), P(), w.BOOL()
             _check(_get_owner(actual, c.byref(a), c.byref(defaulted)))
             _check(_get_owner(expected, c.byref(b), c.byref(defaulted)))
-            return bool(
-                (inherited_flags is not None or control.value & 0x1000)
-                and a
-                and b
-                and _equal_sid(a, b)
-                and _dacl(actual, inherited_flags=inherited_flags) == _dacl(expected)
-            )
+            if (
+                not (inherited_flags is not None or control.value & 0x1000)
+                or not a
+                or not b
+                or _dacl(actual, inherited_flags=inherited_flags) != _dacl(expected)
+            ):
+                return False
+            if _equal_sid(a, b):
+                return True
+        if inherited_flags is None:
+            return False
+        # Objetos herdados podem receber o TokenOwner do processo elevado.
+        # A DACL exata já foi conferida; raízes explícitas só aceitam o usuário.
+        with private_descriptor(owner=_sid(4)) as inherited:  # TokenOwner
+            _check(_get_owner(inherited, c.byref(b), c.byref(defaulted)))
+            return bool(b and _equal_sid(a, b))
     finally:
         _free(actual)
 

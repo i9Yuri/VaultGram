@@ -47,6 +47,10 @@ Detalhes adicionais estão documentados em `docs/ARCHITECTURE.md`, `docs/CORE_AP
 - **Isolamento de credenciais:** `api_id`, `api_hash`, chave do banco TDLib (`0600`) e arquivos de sessão permanecem fora do repositório em `~/.config/vaultgram` e `~/.local/share/vaultgram` no Linux. O Windows usa `%LOCALAPPDATA%/VaultGram`, DACL privada e DPAPI para credenciais e chave.
 - **Criptografia local:** o banco de sessão da TDLib é cifrado com chave aleatória de 32 bytes.
 
+## Suspensão do desenvolvimento
+
+Checkpoint de suspensão em 17/12/2026. O [run de distribuição](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) tinha Linux aprovado (403 testes, cinco casos exclusivos do Windows pulados), Windows em execução e nenhuma pre-release publicada na consulta. A publicação automática depende dos dois jobs aprovados. Consulte [RESUME.md](docs/RESUME.md).
+
 ## Downloads
 
 Os artefatos e seus SHA-256 ficam no [GitHub Releases](https://github.com/i9Yuri/VaultGram/releases). A versão inicial 0.0.1 é uma pre-release condicionada à aprovação dos builds Linux e Windows. [Instalação e limitações](docs/DESKTOP.md#distribuição-pelo-github)

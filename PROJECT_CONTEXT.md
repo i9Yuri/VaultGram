@@ -1,5 +1,9 @@
 # PROJECT_CONTEXT: VaultGram
 
+## Suspensão do desenvolvimento
+
+Checkpoint de suspensão em 17/12/2026. O [run de distribuição](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) tinha Linux aprovado (403 testes, cinco casos exclusivos do Windows pulados), Windows em execução e nenhuma pre-release publicada na consulta. A publicação automática depende dos dois jobs aprovados. Consulte [RESUME.md](docs/RESUME.md).
+
 ## Visão geral
 App desktop pessoal (Nobara/KDE, uso local e privado, não comercial) que usa a conta Telegram do dono como backend de armazenamento, estilo Drive. Stack: Python 3.14, PySide6, TDLib 1.8.72 oficial carregada via `ctypes`, SQLite, pytest, ruff.
 

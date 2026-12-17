@@ -10,6 +10,10 @@ Na pasta VaultGram, execute com o ambiente virtual existente.
 
 Para adicionar o VaultGram ao menu de aplicativos do Plasma, execute `./scripts/install-desktop.sh`. O instalador registra a entrada e o ícone no diretório XDG do usuário. Pode ser repetido. O atalho usa o checkout atual. Reinstale se mover a pasta.
 
+## Suspensão do desenvolvimento
+
+Checkpoint de suspensão em 17/12/2026. O [run de distribuição](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) tinha Linux aprovado (403 testes, cinco casos exclusivos do Windows pulados), Windows em execução e nenhuma pre-release publicada na consulta. A publicação automática depende dos dois jobs aprovados. Consulte [RESUME.md](RESUME.md).
+
 ## Distribuição pelo GitHub
 
 Baixe o pacote da sua plataforma e o respectivo `.sha256` em [Releases](https://github.com/i9Yuri/VaultGram/releases). O instalador Windows x64 é distribuído sem assinatura Authenticode. No Linux sem FUSE, use o modo de extração descrito abaixo.

@@ -95,8 +95,9 @@ fetch ICU-LICENSE.txt f3005e195ff74d8812cc1f182a1c446fab678d70a10e3dada497585bef
 cp -- "$work/ICU-LICENSE.txt" "$stage/notices/"
 chmod +x -- "$work/appimagetool"
 inside() {
-  unshare -Urmpf --mount-proc="$root/proc" bash -ec '
+  unshare -Urmpf bash -ec '
     root=$1; shift
+    mount -t proc proc "$root/proc"
     for device in null zero random urandom; do
       mount --bind "/dev/$device" "$root/dev/$device"
     done

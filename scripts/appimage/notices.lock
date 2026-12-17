@@ -1,0 +1,12 @@
+qtbase.tar.gz 70407e008298e9c5f2be993bc380ee7753774ed206aab31cf727d0e3c6dbe380 https://codeload.github.com/qt/qtbase/tar.gz/refs/tags/v6.12.1
+qtwayland.tar.gz f8df32c9a4b3a38e7e42e12a7b1395aa12feedc68f6ff7f5f70a3841e4a7048f https://codeload.github.com/qt/qtwayland/tar.gz/refs/tags/v6.12.1
+qtsvg.tar.gz b038a93f1ec8a1914b56f2aecea407ed048dc6f385461276ae1b0f52a201183c https://codeload.github.com/qt/qtsvg/tar.gz/refs/tags/v6.12.1
+pyside.tar.gz 89b455f2c8b7d2172826bbc62f02e7c1d28232ba91f4cf3cd084c87ced052c22 https://codeload.github.com/pyside/pyside-setup/tar.gz/refs/tags/v6.12.1
+python.tar.gz dc643a45ece505079eed54dcb805ec6c7e23e41f3a1a7dd11595b12cdf9f75d7 https://codeload.github.com/astral-sh/python-build-standalone/tar.gz/f629dd15aab2fc16cfaf0ac089b620702e08d379
+runtime.tar.gz f5fec23be76e50e2445ed2d018bac49b367490fc483c62c4637e99ec705d27ba https://codeload.github.com/AppImage/type2-runtime/tar.gz/dd6cebedcbddde9c82f89b011e8e1d40b6e43868
+fuse.tar.xz 70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0 https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz
+squashfuse.tar.gz db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3 https://codeload.github.com/vasi/squashfuse/tar.gz/refs/tags/0.5.2
+zstd.tar.gz 30f35f71c1203369dc979ecde0400ffea93c27391bfd2ac5a9715d2173d92ff7 https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v1.5.6
+zlib.tar.gz 17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.1
+mimalloc.tar.gz 0eed39319f139afde8515010ff59baf24de9e47ea316a315398e8027d198202d https://codeload.github.com/microsoft/mimalloc/tar.gz/refs/tags/v2.1.7
+musl.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 https://musl.libc.org/releases/musl-1.2.5.tar.gz

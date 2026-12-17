@@ -2,7 +2,7 @@
 Type=Application
 Name=VaultGram
 GenericName=Armazenamento pessoal
-Comment=Organize seus arquivos no VaultGram Test
+Comment=Organize seus arquivos em um canal privado do Telegram
 Exec=vaultgram
 Icon=io.github.i9Yuri.VaultGram
 Terminal=false

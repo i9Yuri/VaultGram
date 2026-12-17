@@ -9,7 +9,7 @@ O envio guarda apenas a referência final `(chat_id, message_id)` e o ID único 
 ## Camadas
 
 ```text
-Futura interface PySide6
+Interface PySide6
        |
        v
 VaultService ── Catalog (SQLite)
@@ -21,6 +21,12 @@ VaultService ── Catalog (SQLite)
 ```
 
 O núcleo depende da stdlib e reaproveita a codificação pura de volumes e legendas. Os contratos públicos estão em [CORE_API.md](CORE_API.md).
+
+## Plataformas
+
+`vaultgram.local` resolve as raízes locais e expõe as operações usadas para catálogo, perfil, segredo e arquivos temporários. `vaultgram.winfs` contém as chamadas nativas Windows. O núcleo continua independente de Qt e TDLib. `core/download_dest.py` mantém a montagem da fila vinculada a descritores POSIX ou handles NTFS.
+
+`tdjson_ctypes.py` carrega a biblioteca oficial por caminho absoluto. A ordem é `VAULTGRAM_TDJSON_PATH`, quando definida, ou `lib` no pacote ou ao lado do executável empacotado. No Linux, ainda há fallback para `~/.local/share/vaultgram/lib/libtdjson.so`. O Windows carrega as dependências da pasta da DLL e de System32 e consulta a versão 1.8.72 de forma síncrona, antes de criar o cliente. [API JSON da TDLib](https://core.telegram.org/tdlib/docs/td__json__client_8h.html) · [Consulta de versão](https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1get_option.html)
 
 ## Banco e recuperação
 

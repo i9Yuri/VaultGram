@@ -23,6 +23,7 @@ import time
 import uuid
 from pathlib import Path
 
+from vaultgram.local import WINDOWS, private_dir
 from vaultgram.poc.events import (
     build_caption,
     build_manifest_caption,
@@ -40,6 +41,7 @@ from vaultgram.poc.tdlib_poc import (
     harden_permissions,
     load_credentials,
     logout,
+    save_credentials,
 )
 from vaultgram.poc.volumes import (
     IntegrityError,
@@ -64,16 +66,18 @@ LONG = 3600.0
 # ---------- infraestrutura ----------
 def secure_dirs() -> None:
     for d in (CONFIG_DIR, DATA_DIR, RESULTS, WORK):
-        d.mkdir(parents=True, exist_ok=True)
-    for d in (CONFIG_DIR, DATA_DIR):
-        d.chmod(0o700)
+        private_dir(d)
+    if not WINDOWS:
+        for d in (CONFIG_DIR, DATA_DIR):
+            d.chmod(0o700)
 
 
 def save(name: str, data: dict) -> Path:
     secure_dirs()
     path = RESULTS / f"{name}.json"
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False))
-    path.chmod(0o600)
+    if not WINDOWS:
+        path.chmod(0o600)
     return path
 
 
@@ -278,12 +282,8 @@ def cmd_setup() -> None:
     print("Obtenha api_id/api_hash em https://my.telegram.org (API development tools).")
     api_id = int(input("api_id: ").strip())
     api_hash = getpass.getpass("api_hash (não aparece na tela): ").strip()
-    path = CONFIG_DIR / "credentials.json"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"api_id": api_id, "api_hash": api_hash}, f)
-    path.chmod(0o600)
-    print(f"Gravado em {path} (0600). Próximo: login")
+    save_credentials(CONFIG_DIR, api_id, api_hash)
+    print(f"Gravado em {CONFIG_DIR / 'credentials.json'}. Próximo: login")
 
 
 def cmd_login() -> None:

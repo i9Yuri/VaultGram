@@ -1,0 +1,6 @@
+cpython-3.14.10-win-x64.tar.gz f47ace812a8d49a9a81e833e1b53c7115bc64d9202c71ac8a72fb20e49a68517 https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-x86_64-pc-windows-msvc-install_only.tar.gz
+cmake-3.31.10-windows-x86_64.zip 13d1a463d7130df5339baedd63d8ae990aaf385062b2f42f372796143ae94086 https://github.com/Kitware/CMake/releases/download/v3.31.10/cmake-3.31.10-windows-x86_64.zip
+td-13dc0eb.tar.gz 49cb16e5ec0f8ccb620ec1c05b40ed12e95da13c64091c444fd9f0e85c3c6afc https://codeload.github.com/tdlib/td/tar.gz/13dc0eb1222c037858df722cb0141ec436bb23b2
+vcpkg-2026.10.16.tar.gz 0e41e3fc97abf18bd84f52e711eff88ba88726aa316c4f0f41d5bbd7d7b4690e https://codeload.github.com/microsoft/vcpkg/tar.gz/9eec002df1cd109f8f104cd966a763daf9751489
+innosetup-6.7.1.exe 4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0 https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe
+Inno-Setup-LICENSE.txt 2e5346868c2a18434489824e11d65c3031620f792fefc415d05f19cd441abf5c https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_1/license.txt

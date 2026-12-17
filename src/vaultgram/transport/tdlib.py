@@ -24,6 +24,7 @@ from vaultgram.core.contracts import (
 from vaultgram.core.remote import HEX, MAX_METADATA, UUID, valid_copy_caption
 from vaultgram.core.storage import TDLIB_CHANNEL_ID_BASE, StorageProfile, load_storage_profile
 from vaultgram.core.telegram_import import source_chat
+from vaultgram.local import WINDOWS, is_link, private_dir
 from vaultgram.poc.events import build_caption, document_ref, parse_caption, send_outcome
 from vaultgram.poc.policy import PURGE_REQUESTS, Forbidden, Policy
 from vaultgram.poc.tdjson_ctypes import CtypesTdjson
@@ -1176,6 +1177,8 @@ def _authenticated_td(
     prompt,
     report,
     tdjson_path: Path | None,
+    interact=None,
+    check=None,
 ) -> Td:
     def reject_prompt(_kind: str) -> str:
         raise VaultError("auth_required", "A sessão existente exige autenticação.")
@@ -1192,7 +1195,9 @@ def _authenticated_td(
         backend = CtypesTdjson(tdjson_path) if tdjson_path is not None else None
         td = Td(policy=policy, backend=backend) if backend is not None else Td(policy=policy)
     except (OSError, AttributeError):
-        raise VaultError("config", "Biblioteca TDLib indisponível ou incompatível.") from None
+        raise VaultError(
+            "tdlib_unavailable", "Biblioteca TDLib indisponível ou incompatível."
+        ) from None
     try:
         td.retain_file_events = False
         authenticate(
@@ -1200,6 +1205,8 @@ def _authenticated_td(
             api_id,
             api_hash,
             prompt=prompt or reject_prompt,
+            interact=interact,
+            check=check,
             report=report or (lambda _: None),
             config_dir=config_dir,
             data_dir=data_dir,
@@ -1307,7 +1314,13 @@ def open_storage_session(
     """Abre um perfil explícito. O catálogo existente é conferido antes da sessão TDLib."""
     profile.validate()
     path = profile.catalog_path if catalog_path is None else catalog_path
-    if path.exists() or path.is_symlink():
+    if WINDOWS:
+        try:
+            private_dir(profile.config_dir)
+            private_dir(profile.data_dir)
+        except OSError:
+            raise VaultError("config", "Diretórios privados do perfil indisponíveis.") from None
+    if path.exists() or is_link(path):
         with Catalog(path, identity=profile.identity):
             pass
     with _open_channel(profile, prompt=prompt, report=report, tdjson_path=tdjson_path) as adapter:

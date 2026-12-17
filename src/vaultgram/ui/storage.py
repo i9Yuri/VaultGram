@@ -7,7 +7,12 @@ from tempfile import TemporaryDirectory
 from vaultgram.core.contracts import Config, VaultError
 from vaultgram.core.provisioning import ProductionSetup, read_setup_status
 from vaultgram.core.service import VaultService
-from vaultgram.core.storage import load_storage_profile
+from vaultgram.core.storage import (
+    load_storage_profile,
+    production_directories,
+    validate_credentials,
+)
+from vaultgram.poc.tdlib_poc import load_credentials, save_credentials
 
 
 class DesktopStorage:
@@ -48,12 +53,17 @@ class DesktopStorage:
             yield service
 
     @contextmanager
-    def setup(self, prompt, report):
+    def setup(self, prompt, report, *, interact=None, check=None):
         from vaultgram.transport.provisioning import open_provisioning_gateway
 
         with (
             open_provisioning_gateway(
-                self.config_root, self.data_root, prompt=prompt, report=report
+                self.config_root,
+                self.data_root,
+                prompt=prompt,
+                report=report,
+                interact=interact,
+                check=check,
             ) as gateway,
             ProductionSetup(self.config_root, self.data_root, gateway) as setup,
         ):
@@ -61,3 +71,29 @@ class DesktopStorage:
 
     def status(self):
         return read_setup_status(self.data_root)
+
+    def has_setup_credentials(self) -> bool:
+        config, _ = production_directories(self.config_root, self.data_root)
+        try:
+            api_id, api_hash = load_credentials(config, allow_env=False)
+            return bool(validate_credentials(str(api_id), api_hash))
+        except (SystemExit, OSError, VaultError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
+    def save_setup_credentials(self, api_id: int, api_hash: str) -> None:
+        config, _ = production_directories(self.config_root, self.data_root)
+        save_credentials(config, *validate_credentials(str(api_id), api_hash))
+
+
+def startup_profile(storage: DesktopStorage, preferred: str, *, pending: bool = False):
+    """Mantém instalações existentes. Uma instalação interrompida volta ao assistente."""
+    if not pending:
+        fallback = ("production", "test")
+        order = (preferred, *fallback) if preferred in fallback else fallback
+        for environment in dict.fromkeys(order):
+            try:
+                load_storage_profile(storage.config_root, storage.data_root, environment)
+            except VaultError:
+                continue
+            return environment
+    return None

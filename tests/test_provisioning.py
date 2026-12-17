@@ -33,7 +33,7 @@ class Gateway:
         return chat_id
 
     @contextmanager
-    def open_channel(self, identity, *, writable=False):
+    def open_channel(self, identity, *, writable=False, message_id=None):
         access, transport = self.channels[identity.chat_id]
         transport.chat_id = identity.chat_id
         transport.environment = "production"

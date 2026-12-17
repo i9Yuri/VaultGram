@@ -181,6 +181,7 @@ class TransferStatus:
     pause_reason: str | None = None
     priority: int = 0
     auto_resumed: bool = False
+    download_path: str | None = None
 
 
 @dataclass(frozen=True)

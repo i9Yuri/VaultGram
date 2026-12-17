@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHeaderView,
     QLabel,
+    QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QScrollArea,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from .controller import ACTIVE
 from .icons import icon
+from .integration import open_local
 from .models import (
     DIRECTIONS,
     STATES,
@@ -237,6 +240,8 @@ class TransferPage(QWidget):
         self.cancel_button = button("Cancelar", lambda: self._command("cancel"))
         self.table = QTableView()
         self.table.setAccessibleName("Transferências")
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._local_actions)
         self.table.setModel(self.model)
         self.table.setItemDelegateForColumn(3, TransferProgressDelegate(self.table))
         self.table.setIconSize(QSize(18, 18))
@@ -282,6 +287,21 @@ class TransferPage(QWidget):
         self._failed_seen = None
         self._update_actions()
         self._visibility()
+
+    def _local_actions(self, position):
+        index = self.table.indexAt(position)
+        if not index.isValid() or not (path := self.model.status(index).download_path):
+            return
+        path = Path(path)
+        menu = QMenu(self)
+        menu.addAction("Abrir arquivo", lambda: self._open_local(path))
+        menu.addAction("Abrir pasta do arquivo", lambda: self._open_local(path.parent))
+        menu.exec(self.table.viewport().mapToGlobal(position))
+        menu.deleteLater()
+
+    def _open_local(self, path):
+        if not open_local(path):
+            QMessageBox.warning(self, "VaultGram", "Não foi possível abrir o destino do download.")
 
     def _tab_changed(self, index: int) -> None:
         if 0 <= index < len(self._group_keys):

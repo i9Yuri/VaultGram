@@ -1,9 +1,37 @@
 # PROJECT_CONTEXT: VaultGram
 
 ## Visão geral
-App desktop pessoal (Nobara/KDE, uso local e privado, não comercial) que usa a conta Telegram do dono como backend de armazenamento, estilo Drive. Stack: Python 3.14, PySide6, TDLib 1.8.72 oficial compilada localmente (`libtdjson.so` via `ctypes`), SQLite, pytest, ruff.
+App desktop pessoal (Nobara/KDE, uso local e privado, não comercial) que usa a conta Telegram do dono como backend de armazenamento, estilo Drive. Stack: Python 3.14, PySide6, TDLib 1.8.72 oficial carregada via `ctypes`, SQLite, pytest, ruff.
 
-Evolução futura de escopo (não implementada ainda): suporte multiplataforma para Linux, Windows e Android, com instalação autocontida e configuração inicial guiada.
+## Distribuição pelo GitHub Actions (30, 2026-12-17)
+
+- O workflow consolida a distribuição Linux x86_64 e Windows x64 a partir do checkpoint remoto `80f97b9`. Os jobs usam scripts fixados, testes nativos, perfis temporários e hashes. Apenas o job de publicação escreve em Releases após a aprovação dos dois builds.
+- O gatilho manual guarda os artefatos e pode publicar pelo branch padrão. Tags de versão também disparam a distribuição. A versão inicial `v0.0.1` usa o canal de pre-release. [Instalação e limites](docs/DESKTOP.md#distribuição-pelo-github)
+
+## Instalador Windows x64 (29, 2026-12-17)
+
+- Build nativo preparado com PyInstaller `onedir` e Inno Setup por usuário. O aplicativo fica em `%LOCALAPPDATA%/Programs/VaultGram` e mantém sessões, configurações e catálogos no perfil original.
+- O script prevê o artefato e o SHA-256 em `dist/`, executa os cinco testes Windows e verifica a TDLib oficial 1.8.72, FTS5, Qt e a inicialização do pacote. A opção de CI cobre instalação, reinstalação e desinstalação com dados sintéticos. O instalador e as verificações nativas são produzidos pelo job Windows da distribuição. [Build e uso](docs/DESKTOP.md#instalador-windows-x64)
+
+## Distribuição Linux autocontida (28, 2026-12-17)
+
+- PyInstaller 6.19.0 `onedir` em AppImage Type 2 x86_64, construído em Ubuntu Base 22.04.5 com snapshot APT fixado. Inclui CPython 3.14.10, SQLite FTS5, PySide6 Essentials 6.12.1 com Qt offscreen, Wayland e X11, TDLib oficial 1.8.72 e o assistente Navy.
+- `scripts/build-appimage.sh` gera o artefato e SHA-256 em `dist/`. O layout conserva o carregamento de TDLib em `lib/` e os caminhos de dados do desktop. O AppDir carrega os avisos das dependências e a licença do VaultGram. [Build e uso](docs/DESKTOP.md#appimage-para-linux-x86_64)
+- O AppImage foi validado por extração no Nobara/KDE Wayland e em Ubuntu 22.04 limpo com X11 virtual. Confirmados SQLite 3.54.1 com FTS5, TDLib, catálogo com transporte simulado, recursos e abertura do assistente com perfil temporário. A suíte passou com 401 testes e cinco casos Windows pulados. Dois builds com o mesmo cache nativo foram idênticos byte a byte. GNOME e montagem por FUSE continuam pendentes.
+
+## Portabilidade Linux e Windows (27, 2026-12-17)
+
+- O Linux conserva os caminhos da sessão e a integração XDG do desktop. O Windows usa `%LOCALAPPDATA%/VaultGram/{config,data,cache}`, DACL privada, DPAPI por usuário para credenciais e chave TDLib, lock nativo por catálogo e SQLite separado por perfil.
+- A TDLib procura uma biblioteca distribuída em `lib/`, aceita override absoluto e mantém o fallback histórico Linux. O carregador Windows restringe a busca de dependências e confere a versão 1.8.72 antes de criar o cliente.
+- Downloads Windows vinculam a fila ao diretório NTFS aberto e publicam o arquivo verificado por hard link sem sobrescrita. A fila mantém os checkpoints SHA-256. A identidade da origem usa ID de volume e arquivo e acompanha o ChangeTime. Os manifestos mantêm os timestamps Unix ns e o protocolo remoto v1.
+- O desktop usa os diálogos de arquivo e as associações de aplicativos do Qt. No Linux, a suíte passou com 399 testes, incluindo 14 de simulação Windows. Cinco testes nativos Windows ficaram pendentes. Ruff, `git diff --check -- .`, `--check-ui` e a consulta local de versão da TDLib passaram. Android segue como etapa futura. [Desktop e empacotamento](docs/DESKTOP.md#linux-e-windows)
+
+## Assistente de configuração inicial (26, 2026-12-17)
+
+- Na ausência de um perfil configurado, o desktop abre o assistente VaultGram Navy. A preferência de primeira execução só é concluída ao abrir a janela principal de produção. Instalações já configuradas abrem diretamente no perfil escolhido.
+- A produção guarda as credenciais em arquivo privado publicado atomicamente. O worker reutiliza a autenticação TDLib com telefone, código conforme o meio de entrega, e-mail e 2FA. Cancelar encerra o cliente preservando a sessão local, sem revogação.
+- A criação e a recuperação reutilizam o provisionador persistente. A descoberta depende do link privado ou ID de um canal e de seleção explícita. Criação sem resposta exige reconciliação da marca antes de continuar. A verificação confere SQLite, diretórios, sessão, identidade e acesso ao canal.
+- Validação em simulação e offscreen. A validação operacional de produção continua pendente.
 
 ## Consolidação do desktop (25.3, 2026-12-17)
 

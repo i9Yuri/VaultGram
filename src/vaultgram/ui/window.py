@@ -1483,12 +1483,16 @@ class VaultWindow(QMainWindow):
             "phone": "Telefone com código do país",
             "code": "Código do Telegram",
             "password": "Senha de duas etapas",
+            "email": "E-mail de autenticação",
+            "email_code": "Código recebido por e-mail",
         }
         text, accepted = QInputDialog.getText(
             self,
             "Autenticar produção",
             prompts.get(kind, "Credencial"),
-            QLineEdit.EchoMode.Password if kind == "password" else QLineEdit.EchoMode.Normal,
+            QLineEdit.EchoMode.Password
+            if kind in {"password", "email_code"}
+            else QLineEdit.EchoMode.Normal,
         )
         respond(text if accepted else None)
 

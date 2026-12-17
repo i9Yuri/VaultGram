@@ -1,0 +1,165 @@
+name: Distribuição VaultGram
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publicar a versão do main após os dois builds
+        type: boolean
+        default: false
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: distribution-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: AppImage Linux x86_64
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ferramentas do runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils xvfb xauth libgl1 libegl1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            dist/.build-appimage/*.tar.*
+            dist/.build-appimage/appimagetool
+            dist/.build-appimage/runtime
+            dist/.build-appimage/root/td
+            dist/.build-appimage/root/work/td
+          key: linux-22.04-x64-${{ hashFiles('scripts/build-appimage.sh', 'scripts/appimage/**') }}
+      - name: Build e verificações internas do AppImage
+        env:
+          VAULTGRAM_BUILD_JOBS: '4'
+        run: ./scripts/build-appimage.sh
+      - name: Testes nativos e verificação X11
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$PWD/dist/.build-appimage/root/python/bin/python3"
+          "$python" -m pip install --require-hashes --only-binary=:all: --no-deps -r scripts/ci/linux-tests.txt
+          home=$(mktemp -d)
+          HOME="$home" QT_QPA_PLATFORM=offscreen "$python" -m pytest -q
+          version=$("$python" -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_REF_TYPE == tag ]]; then [[ $GITHUB_REF_NAME == "v$version" ]]; fi
+          package="VaultGram-$version-linux-x86_64.AppImage"
+          (cd dist && sha256sum -c "$package.sha256")
+          HOME="$home" QT_QPA_PLATFORM=xcb QT_XCB_GL_INTEGRATION=none xvfb-run -a \
+            timeout 60 "./dist/$package" --appimage-extract-and-run --check-package
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vaultgram-linux-x86_64
+          path: |
+            dist/VaultGram-${{ steps.verify.outputs.version }}-linux-x86_64.AppImage
+            dist/VaultGram-${{ steps.verify.outputs.version }}-linux-x86_64.AppImage.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  windows:
+    name: Instalador Windows x64
+    if: ${{ !github.event.repository.private }}
+    runs-on: windows-2022
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            dist/.build-windows/downloads
+            dist/.build-windows/td-13dc0eb
+            dist/.build-windows/td-build
+            dist/.build-windows/vcpkg-2026.10.16/installed
+          key: windows-2022-x64-${{ hashFiles('scripts/build-windows.ps1', 'scripts/windows/sources.lock') }}
+      - name: Build, testes nativos e ciclo do instalador
+        shell: pwsh
+        run: ./scripts/build-windows.ps1 -VerifyInstaller
+      - name: Verificar SHA-256
+        id: verify
+        shell: pwsh
+        run: |
+          $installer = @(Get-ChildItem dist -Filter 'VaultGram-*-windows-x64-setup.exe')
+          if ($installer.Count -ne 1 -or $installer[0].Name -notmatch '^VaultGram-(\d+\.\d+\.\d+)-windows-x64-setup\.exe$') {
+            throw 'Nome ou número inesperado de instaladores.'
+          }
+          $version = $Matches[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw 'A tag não corresponde à versão do instalador.'
+          }
+          $expected = (Get-Content -Raw -LiteralPath "$($installer[0].FullName).sha256").Trim()
+          $actual = (Get-FileHash -LiteralPath $installer[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -ne "$actual  $($installer[0].Name)") { throw 'SHA-256 incorreto.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vaultgram-windows-x64
+          path: |
+            dist/VaultGram-${{ steps.verify.outputs.version }}-windows-x64-setup.exe
+            dist/VaultGram-${{ steps.verify.outputs.version }}-windows-x64-setup.exe.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publicar no GitHub Releases
+    needs: [linux, windows]
+    if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vaultgram-*
+          merge-multiple: true
+          path: release-assets
+      - name: Conferir e publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.linux.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$VERSION"
+          linux="VaultGram-$VERSION-linux-x86_64.AppImage"
+          windows="VaultGram-$VERSION-windows-x64-setup.exe"
+          files=("$linux" "$linux.sha256" "$windows" "$windows.sha256")
+          (cd release-assets && sha256sum -c "$linux.sha256" "$windows.sha256")
+          options=()
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME == "$tag" ]]
+            options+=(--verify-tag)
+          else
+            # O GitHub cria a tag do commit aprovado somente nesta etapa.
+            if existing=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null); then
+              [[ $existing == "$GITHUB_SHA" ]]
+            fi
+            options+=(--target "$GITHUB_SHA")
+          fi
+          if [[ $VERSION == 0.0.1 ]]; then options+=(--prerelease); fi
+          gh release create "$tag" "${files[@]/#/release-assets/}" \
+            --title "VaultGram $VERSION" --notes-file .github/release-notes.md "${options[@]}"

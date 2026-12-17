@@ -1,6 +1,5 @@
 """Catálogo transacional e journal local. O SQLite nunca faz chamadas de rede."""
 
-import fcntl
 import json
 import os
 import re
@@ -13,6 +12,8 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, fields
 from pathlib import Path
+
+from vaultgram.local import WINDOWS, catalog_file, lock_catalog
 
 from .contracts import Change, Node, StorageIdentity, VaultError
 
@@ -165,18 +166,16 @@ def node_from(row: sqlite3.Row) -> Node:
 
 class Catalog:
     def __init__(self, path: Path, *, identity: StorageIdentity | None = None):
-        self.path = path.resolve()
+        self.path = path.absolute() if WINDOWS else path.resolve()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._file = os.open(
-            str(self.path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
-        )
+        self._file = catalog_file(self.path.with_name(self.path.name + ".lock"))
         try:
             try:
-                fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_catalog(self._file)
             except BlockingIOError:
                 raise VaultError("busy", "Catálogo em uso.") from None
-            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fd = catalog_file(self.path)
             os.close(fd)
             self._db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
             self._db.row_factory = sqlite3.Row

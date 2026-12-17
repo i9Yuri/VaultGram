@@ -44,6 +44,12 @@ Auditoria de 2026-12-14, conta pessoal principal. Cada item indica a evidência.
 ## 5. Permissões (antes → depois)
 Antes: `db.sqlite` 644, `tdlib_db`/`tdlib_files` 750, `results`/`poc_work` 755 (diretório pai 0700 já bloqueava outros usuários). Depois: todos diretórios 0700, arquivos 0600 (`harden_permissions`, executado ao abrir e ao fechar o cliente; `umask 077` no processo). Verificado com `find -perm /077`: vazio. A sessão continuou válida (login com 0 interações).
 
+### Windows
+
+O Windows guarda os dados per-user em `%LOCALAPPDATA%/VaultGram`. DACLs protegidas e herdáveis concedem acesso ao SID do usuário e ao SYSTEM. A sessão recusa redirecionamentos e itens com DACL incompatível. DPAPI em escopo do usuário cifra o conteúdo de `credentials.json` e `tdlib.key` antes da gravação. O banco da TDLib continua cifrado com a chave aleatória do próprio perfil. Os arquivos em cache herdam a DACL.
+
+Credenciais DPAPI e sessões locais devem ser recriadas ao migrar de Linux ou de conta Windows. O catálogo remoto pode ser recuperado pelo assistente. A proteção local delimita o acesso de outras contas comuns e mantém o usuário atual e os administradores como parte da fronteira de confiança. [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) · [Controle de acesso a arquivos](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
+
 ## 6. Git
 - `git grep` de `api_hash`, `api_id` e da chave em todas as revisões que tocam `VaultGram`, e na árvore de trabalho: nenhuma ocorrência. Nenhum arquivo rastreado de credenciais, chaves, sessões ou resultados (`.gitignore` cobre).
 - Único telefone no histórico: número fictício `+5511999990000` em `tests/test_auth.py`.
@@ -84,7 +90,7 @@ Base consultada no checkout local do commit `13dc0eb`. [Esquema TDLib](https://g
 
 ## Configuração inicial de produção
 
-A política de provisionamento autoriza a conta autenticada e uma solicitação de criação por sessão, ligada a uma intenção persistida com marca na descrição. A criação não aceita fórum, importação ou temporizador de remoção. A descoberta não enumera os chats da conta. Cada acesso usa um único ID indicado, com verificação do canal privado, do papel de proprietário/membro e do temporizador no início da sessão. Recuperação usa acesso somente leitura. O único documento publicável no transporte de configuração é o marcador de identidade `storage` v1.
+A política de provisionamento autoriza a conta autenticada e uma solicitação de criação por sessão, ligada a uma intenção persistida com marca na descrição. A criação não aceita fórum, importação ou temporizador de remoção. A descoberta não enumera os chats da conta. Se a pessoa informar um link privado de mensagem, a política autoriza apenas a resolução da referência exata para carregar o canal na sessão, sem conceder acesso ao arquivo dessa mensagem. Cada acesso usa um único ID indicado, com verificação do canal privado, do papel de proprietário/membro e do temporizador no início da sessão. Recuperação usa acesso somente leitura. O único documento publicável no transporte de configuração é o marcador de identidade `storage` v1.
 
 A TDLib 1.8.72 não expõe uma chave de idempotência para a criação. Após perda da resposta, a configuração exige confirmação pelo ID e pela marca antes de prosseguir. O catálogo é preparado separadamente e instalado com operação sem sobrescrita. As credenciais e a sessão permanecem fora do Git, e `deleteMessages` segue negado. Validação por stubs. [Esquema TDLib](https://github.com/tdlib/td/blob/13dc0eb1222c037858df722cb0141ec436bb23b2/td/generate/scheme/td_api.tl) · [Envio da criação em ChatManager](https://github.com/tdlib/td/blob/13dc0eb1222c037858df722cb0141ec436bb23b2/td/telegram/ChatManager.cpp)
 

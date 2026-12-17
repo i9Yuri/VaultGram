@@ -103,3 +103,53 @@ def test_tdlib_incompatible_channel_stops_before_reading_history(tmp_path, monke
     ):
         pytest.fail("Canal incompatível foi aberto")
     assert error.value.code == "forbidden"
+
+
+def test_provisioning_loads_only_message_link_from_explicitly_selected_channel(
+    tmp_path, monkeypatch
+):
+    class FreshTd(StubTd):
+        linked = False
+
+        def call(self, request, **kwargs):
+            kind = request["@type"]
+            if kind == "getMessageLinkInfo":
+                self.policy.check(request)
+                self.requests.append(request)
+                assert request["url"] == "https://t.me/c/12/345"
+                self.linked = True
+                result = {
+                    "@type": "messageLinkInfo",
+                    "chat_id": CHAT,
+                    "message": {"content": {"document": {"@type": "file", "id": 5}}},
+                }
+            else:
+                if kind == "getChat":
+                    assert self.linked
+                result = super().call(request, **kwargs)
+            self.policy.harvest(result)
+            return result
+
+    td = None
+
+    def authenticated(_config, _data, policy, **_):
+        nonlocal td
+        td = FreshTd(policy)
+        return td
+
+    monkeypatch.setattr(provisioning, "_authenticated_td", authenticated)
+    link = {"@type": "getMessageLinkInfo", "url": "https://t.me/c/12/345"}
+    with provisioning.open_provisioning_gateway(tmp_path / "config", tmp_path / "data") as gateway:
+        with pytest.raises(Forbidden):
+            td.call(link)
+        identity = StorageIdentity("production", CHAT, "files")
+        with gateway.open_channel(identity, message_id=345):
+            assert 5 not in td.policy.allowed_files
+            assert [r["@type"] for r in td.requests[:3]] == [
+                "getMe",
+                "getMessageLinkInfo",
+                "getChat",
+            ]
+            for request in (link, {**link, "url": "https://t.me/c/13/345"}):
+                with pytest.raises(Forbidden):
+                    td.call(request)

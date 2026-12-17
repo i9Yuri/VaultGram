@@ -13,3 +13,4 @@ poc_work/
 *.vol
 *.part
 .directory
+/dist/

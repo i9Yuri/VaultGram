@@ -29,7 +29,10 @@ def parse_status_kib(text: str, field: str) -> int | None:
 
 def memory_mib() -> dict:
     """RSS atual e pico (VmHWM) do processo, em MiB. TDLib roda no mesmo processo."""
-    text = Path("/proc/self/status").read_text()
+    try:
+        text = Path("/proc/self/status").read_text()
+    except OSError:
+        return {"rss_mib": None, "peak_rss_mib": None}
     out = {}
     for key, field in (("rss_mib", "VmRSS"), ("peak_rss_mib", "VmHWM")):
         kib = parse_status_kib(text, field)

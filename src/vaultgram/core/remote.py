@@ -4,11 +4,11 @@ import hashlib
 import json
 import re
 import sqlite3
-import tempfile
 import time
 from pathlib import Path
 from threading import RLock
 
+from vaultgram.local import temporary_work
 from vaultgram.poc.events import build_caption, parse_caption
 
 from .catalog import RECORD_FIELDS, Catalog, encode
@@ -302,7 +302,7 @@ class RemoteStore:
                 return MessageRef(**json.loads(row[0]))
         found = self.find(caption, progress) if row is not None else None
         if found is None:
-            with tempfile.TemporaryDirectory(prefix="vaultgram-meta-") as work:
+            with temporary_work(prefix="vaultgram-meta-") as work:
                 path = Path(work) / f"{kind}.{key}.json"
                 path.write_bytes(raw)
                 found = self.send(path, caption, progress)
@@ -338,7 +338,7 @@ class RemoteStore:
             or not HEX.fullmatch(cap["h"])
         ):
             raise VaultError("integrity", "Documento de catálogo fora dos limites.")
-        with tempfile.TemporaryDirectory(prefix="vaultgram-meta-") as work:
+        with temporary_work(prefix="vaultgram-meta-") as work:
             path = Path(work) / "metadata.json"
             download(path)
             with path.open("rb") as stream:

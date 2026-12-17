@@ -7,10 +7,19 @@ from collections.abc import Iterable
 from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 from threading import RLock
 from typing import Protocol
 from uuid import uuid4
+
+from vaultgram.local import (
+    WINDOWS,
+    is_link,
+    private_dir,
+    publish_bytes,
+    sync_directory,
+    temporary_work,
+)
 
 from .catalog import Catalog, encode
 from .contracts import Config, StorageIdentity, Transport, VaultError
@@ -57,7 +66,7 @@ class ProvisioningGateway(Protocol):
     def create_channel(self, title: str, description: str) -> int: ...
 
     def open_channel(
-        self, identity: StorageIdentity, *, writable: bool = False
+        self, identity: StorageIdentity, *, writable: bool = False, message_id: int | None = None
     ) -> AbstractContextManager[tuple[ChannelAccess, Transport]]: ...
 
 
@@ -98,7 +107,10 @@ class StorageDiscovery:
 
 
 def _sync_path(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
+    if path.is_dir():
+        sync_directory(path)
+        return
+    fd = os.open(path, os.O_RDWR if WINDOWS else os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
@@ -149,7 +161,7 @@ def _decode_status(row) -> SetupStatus | None:
 def read_setup_status(data_root: Path) -> SetupStatus | None:
     """Lê as fases persistidas sem abrir sessão ou tomar o lock do provisionamento."""
     path = data_root / "production" / "setup.db"
-    if path.is_symlink():
+    if is_link(path):
         raise VaultError("config", "O estado de configuração aponta para um caminho inválido.")
     if not path.is_file():
         return None
@@ -170,15 +182,13 @@ class ProductionSetup:
         if type(gateway.account_id) is not int or gateway.account_id <= 0:
             raise VaultError("auth_required", "Não foi possível confirmar a conta autenticada.")
         for directory in (config, data):
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            private_dir(directory)
         self._config_root, self._data_root = config_root, data_root
         self._profile_path = config / "storage.json"
         self._target = data / "vault.db"
         self._stage = data / "setup-catalog.db"
         for name in ("setup.db", "setup-catalog.db"):
-            if any(
-                (data / (name + suffix)).is_symlink() for suffix in ("", "-wal", "-shm", ".lock")
-            ):
+            if any(is_link(data / (name + suffix)) for suffix in ("", "-wal", "-shm", ".lock")):
                 raise VaultError(
                     "config", "O estado de configuração aponta para um caminho inválido."
                 )
@@ -221,16 +231,16 @@ class ProductionSetup:
         return profile
 
     def _check_destination(self, identity: StorageIdentity | None, *, installing: bool = False):
-        if (self._target.exists() or self._target.is_symlink()) and (
+        if (self._target.exists() or is_link(self._target)) and (
             not installing
-            or self._target.is_symlink()
+            or is_link(self._target)
             or not self._stage.is_file()
             or not self._target.samefile(self._stage)
         ):
             raise VaultError(
                 "catalog_exists", "Já existe um catálogo de produção. Ele foi preservado."
             )
-        if (self._profile_path.exists() or self._profile_path.is_symlink()) and (
+        if (self._profile_path.exists() or is_link(self._profile_path)) and (
             identity is None
             or load_storage_profile(self._config_root, self._data_root, "production").identity
             != identity
@@ -245,9 +255,14 @@ class ProductionSetup:
         self._check_destination(identity)
 
     @contextmanager
-    def _channel(self, identity: StorageIdentity, *, writable: bool = False):
+    def _channel(
+        self, identity: StorageIdentity, *, writable: bool = False, message_id: int | None = None
+    ):
         self._profile(identity)
-        with self._gateway.open_channel(identity, writable=writable) as (access, transport):
+        with self._gateway.open_channel(identity, writable=writable, message_id=message_id) as (
+            access,
+            transport,
+        ):
             if access.chat_id != identity.chat_id or not (
                 access.private is True and access.owner is True and access.can_post is True
             ):
@@ -330,13 +345,78 @@ class ProductionSetup:
             with catalog.transaction() as db:
                 return db.execute("SELECT coalesce(max(seq),0) FROM journal").fetchone()[0]
 
-    def discover(self, chat_ids: Iterable[int]) -> StorageDiscovery:
+    def verify(self, report) -> None:
+        """Confere a instalação existente sem reconstruir ou regravar o catálogo."""
+        state = self.status()
+        if state is None or state.state != "ready" or state.account_id != self._gateway.account_id:
+            raise VaultError(
+                "config", "A instalação ainda precisa ser concluída pela conta original."
+            )
+        profile = load_storage_profile(self._config_root, self._data_root, "production")
+        if profile.identity != state.identity:
+            raise VaultError(
+                "remote_identity", "O perfil local diverge do armazenamento selecionado."
+            )
+
+        try:
+            for directory in (
+                profile.config_dir,
+                profile.data_dir,
+                profile.data_dir / "tdlib_db",
+                profile.data_dir / "tdlib_files",
+            ):
+                with TemporaryDirectory(prefix=".verificacao-", dir=directory):
+                    pass
+        except OSError:
+            raise VaultError(
+                "setup_io",
+                "O VaultGram precisa de acesso às pastas locais. Confira o espaço livre e as "
+                "permissões da sua pasta pessoal no gerenciador de arquivos.",
+            ) from None
+        report("directories")
+
+        path = profile.catalog_path
+        try:
+            with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as db:
+                Catalog.check_storage_identity(db, profile.identity)
+                if (
+                    db.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+                    or db.execute("PRAGMA foreign_key_check").fetchone() is not None
+                ):
+                    raise sqlite3.DatabaseError
+        except sqlite3.Error:
+            raise VaultError(
+                "integrity",
+                "O catálogo local está inacessível ou inconsistente. "
+                "Os arquivos locais foram preservados.",
+            ) from None
+        report("catalog")
+
+        identity = profile.identity
+        with self._channel(identity) as (_, transport):
+            report("channel")
+            marker, history = self._metadata(
+                RemoteStore(self._ledger, transport, self._config(identity)), identity
+            )
+            # O provisionador permite recuperar histórico legado vinculado ao perfil local.
+            if not marker and not (state.mode == "recover" and history):
+                raise VaultError(
+                    "storage_missing", "A identidade não pôde ser confirmada no canal."
+                )
+        report("identity")
+
+    def discover(
+        self, chat_ids: Iterable[int], *, message_id: int | None = None
+    ) -> StorageDiscovery:
+        selected = tuple(dict.fromkeys(chat_ids))
+        if message_id is not None and len(selected) != 1:
+            raise VaultError("config", "Um link de mensagem deve apontar para um único canal.")
         candidates, issues = [], []
-        with self._lock, TemporaryDirectory(prefix="vaultgram-discovery-") as work:
-            for chat_id in dict.fromkeys(chat_ids):
+        with self._lock, temporary_work(prefix="vaultgram-discovery-") as work:
+            for chat_id in selected:
                 try:
                     probe = StorageIdentity("production", chat_id, "setup-probe")
-                    with self._channel(probe) as (_, transport):
+                    with self._channel(probe, message_id=message_id) as (_, transport):
                         namespaces = set()
                         for doc in transport.documents():
                             announcement = _announcement(doc.caption)
@@ -418,7 +498,9 @@ class ProductionSetup:
             )
             return self.resume()
 
-    def resume(self, *, channel_id: int | None = None) -> SetupStatus:
+    def resume(
+        self, *, channel_id: int | None = None, message_id: int | None = None
+    ) -> SetupStatus:
         with self._lock:
             state = self.status()
             if state is None:
@@ -437,7 +519,7 @@ class ProductionSetup:
                             "A criação ficou sem confirmação. Selecione o canal que contém a marca desta configuração.",
                         )
                     identity = StorageIdentity("production", channel_id, state.namespace)
-                    with self._channel(identity) as (access, _):
+                    with self._channel(identity, message_id=message_id) as (access, _):
                         if access.description != state.channel_marker:
                             raise VaultError(
                                 "remote_identity", "O canal não contém a marca desta criação."
@@ -502,12 +584,9 @@ class ProductionSetup:
             os.link(self._stage, self._target)
         _sync_path(self._target.parent)
         if not self._profile_path.exists():
-            with NamedTemporaryFile(dir=self._profile_path.parent) as tmp:
-                tmp.write(encode(asdict(state.identity)).encode())
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                os.link(tmp.name, self._profile_path)
-        _sync_path(self._profile_path.parent)
+            publish_bytes(self._profile_path, encode(asdict(state.identity)).encode())
+        else:
+            _sync_path(self._profile_path.parent)
         self._check_destination(state.identity, installing=True)
         ready = self._transition(state, "ready")
         with suppress(OSError):

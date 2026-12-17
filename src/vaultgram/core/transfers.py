@@ -6,7 +6,6 @@ import mimetypes
 import os
 import sqlite3
 import stat
-import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -15,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Condition, Lock, RLock
 
+from vaultgram.local import WINDOWS, is_link, temporary_work
 from vaultgram.poc.events import build_caption, parse_caption
 from vaultgram.poc.volumes import CHUNK, Volume, build_manifest
 
@@ -22,7 +22,7 @@ from . import download_dest as destination
 from . import telegram_import
 from .catalog import Catalog, encode, name_key
 from .contracts import MessageRef, QueueProgress, TransferControl, TransferStatus, VaultError
-from .fsmeta import restore_mtime, source_times
+from .fsmeta import open_source, restore_times, source_directory, source_metadata, source_times
 from .remote import RemoteStore, copy_caption, ignore_progress, validate_manifest, volume_caption
 
 ACTIVE = ("queued", "running", "paused", "retry")
@@ -41,18 +41,22 @@ TRANSFER_ROWS = (
 )
 
 
-def signature(st: os.stat_result) -> str:
+def signature(st: os.stat_result, *, file_id=None, created_ns=None) -> str:
+    if file_id is not None:
+        return encode([*file_id, created_ns, st.st_size, st.st_mtime_ns])
     # `st_dev` não é estável entre reinícios (subvolumes btrfs, USB) e `st_ctime` muda com
     # chmod, links e xattrs. A impressão digital do conteúdo é persistida separadamente.
     return encode([st.st_ino, st.st_size, st.st_mtime_ns])
 
 
-def same_source(st: os.stat_result, stored: str | None) -> bool:
+def same_source(st: os.stat_result, stored: str | None, *, file_id=None, created_ns=None) -> bool:
     """Compara com a assinatura salva. Aceita o formato antigo [dev, ino, size, mtime, ctime]."""
     try:
         saved = json.loads(stored)
     except (TypeError, ValueError):
         return False
+    if file_id is not None:
+        return saved == [*file_id, created_ns, st.st_size, st.st_mtime_ns]
     if isinstance(saved, list) and len(saved) == 5:
         saved = saved[1:4]
     return saved == [st.st_ino, st.st_size, st.st_mtime_ns]
@@ -64,6 +68,7 @@ def safe_component(name: str) -> str:
         name_key(name)
     except VaultError:
         raise VaultError("invalid_name", "O catálogo contém um nome de arquivo inseguro.") from None
+    destination.validate_component(name)
     return name
 
 
@@ -72,7 +77,7 @@ def _fast_limit(volume_size: int) -> int:
 
 
 def source_info(path: Path):
-    if path.is_symlink():
+    if is_link(path):
         raise VaultError("invalid_source", "Links simbólicos não são aceitos no upload.")
     st = path.stat()
     if not stat.S_ISREG(st.st_mode):
@@ -196,7 +201,15 @@ class Transfers:
     def _enqueue_upload(self, db, path: Path, parent_id: str | None, name: str | None) -> int:
         st = source_info(path)
         mime = mimetypes.guess_type(str(path))[0]
-        times = source_times(path, st)
+        if WINDOWS:
+            with open_source(path) as src:
+                st = os.fstat(src.fileno())
+                file_id, created, _ = source_metadata(src.fileno())
+                fingerprint = signature(st, file_id=file_id, created_ns=created)
+                times = source_times(path, st, created_ns=created)
+        else:
+            fingerprint = signature(st)
+            times = source_times(path, st)
         node_id = self.catalog.create(
             db,
             path.name if name is None else name,
@@ -209,11 +222,16 @@ class Transfers:
         return db.execute(
             "INSERT INTO transfer(node_id,direction,state,path,source_signature,volume_size) "
             "VALUES(?,'up','queued',?,?,?)",
-            (node_id, str(path.resolve()), signature(st), self.config.volume_size),
+            (
+                node_id,
+                str(path.absolute() if WINDOWS else path.resolve()),
+                fingerprint,
+                self.config.volume_size,
+            ),
         ).lastrowid
 
     def enqueue_directory(self, path: Path, parent_id: str | None) -> tuple[str, list[int]]:
-        if path.is_symlink() or not path.is_dir():
+        if is_link(path) or not path.is_dir():
             raise VaultError("invalid_source", "A origem precisa ser um diretório regular.")
         with self.catalog.names(), self.catalog.mutation() as db:
             root = self.catalog.create(db, path.name, parent_id)
@@ -222,15 +240,16 @@ class Transfers:
             pending = [(path, root)]
             while pending:
                 directory, parent = pending.pop()
-                for child in sorted(directory.iterdir()):
-                    if child.is_symlink():
-                        raise VaultError("invalid_source", "Links simbólicos não são aceitos.")
-                    if child.is_dir():
-                        folder = self.catalog.create(db, child.name, parent)
-                        folders.append(folder)
-                        pending.append((child, folder))
-                    else:
-                        transfers.append(self._enqueue_upload(db, child, parent, None))
+                with source_directory(directory):
+                    for child in sorted(directory.iterdir()):
+                        if is_link(child):
+                            raise VaultError("invalid_source", "Links simbólicos não são aceitos.")
+                        if child.is_dir():
+                            folder = self.catalog.create(db, child.name, parent)
+                            folders.append(folder)
+                            pending.append((child, folder))
+                        else:
+                            transfers.append(self._enqueue_upload(db, child, parent, None))
             self.catalog.record(db, "mkdir_tree", folders)
         if transfers:
             self._wake_queue()
@@ -240,7 +259,7 @@ class Transfers:
         dest = destination.absolute(dest)
         try:
             with (
-                destination.directory(dest.parent.parts[1:]) as parent,
+                destination.directory(dest.parent) as parent,
                 self.catalog.mutation() as db,
             ):
                 destination.absent(parent, dest.name)
@@ -256,6 +275,9 @@ class Transfers:
 
     @staticmethod
     def _insert_download(db, node, dest: Path, root: Path | None, parent: int) -> int:
+        parent_id = encode(destination.identity(parent))
+        if WINDOWS:
+            destination.reject_queued_windows(db, parent_id, dest.name)
         return db.execute(
             "INSERT INTO transfer(node_id,direction,state,path,volume_size,dest_root,dest_identity) "
             "VALUES(?,'down','queued',?,?,?,?)",
@@ -264,7 +286,7 @@ class Transfers:
                 str(dest),
                 json.loads(node["manifest"])["volume_size"],
                 None if root is None else str(root),
-                encode(destination.identity(parent)),
+                parent_id,
             ),
         ).lastrowid
 
@@ -272,7 +294,7 @@ class Transfers:
         root = destination.absolute(dest_dir)
         try:
             with (
-                destination.directory(root.parts[1:], missing=True) as anchor,
+                destination.directory(root, missing=True) as anchor,
                 self.catalog.mutation() as db,
             ):
                 if anchor is None:
@@ -300,7 +322,7 @@ class Transfers:
                             raise destination.changed()
                         if parents[path] is None:
                             try:
-                                os.mkdir(path[-1], dir_fd=parent)
+                                destination.mkdir(parent, path[-1])
                             except FileExistsError:
                                 raise destination.changed() from None
                         with destination.directory(path[-1:], root=parent) as fd:
@@ -424,6 +446,7 @@ class Transfers:
             row["pause_reason"],
             row["priority"],
             row["id"] in self._auto_resumed,
+            download_path=row["path"] if state == "done" and row["direction"] == "down" else None,
         )
 
     @staticmethod
@@ -536,6 +559,10 @@ class Transfers:
             if action == "queued" and state in ("paused", "retry", "failed"):
                 if row["command"] == "cancelled":
                     raise VaultError("invalid_state", "O cancelamento ainda está em reconciliação.")
+                if WINDOWS and state == "failed" and row["direction"] == "down":
+                    destination.reject_queued_windows(
+                        db, row["dest_identity"], Path(row["path"]).name
+                    )
                 db.execute(
                     "UPDATE transfer SET state='queued',pause_reason=NULL,command=NULL,"
                     "retry_at=0,attempts=0,error=NULL WHERE id=?",
@@ -1066,7 +1093,10 @@ class Transfers:
     @staticmethod
     def _check_upload_stat(src, row, ctime: int) -> None:
         st = os.fstat(src.fileno())
-        if st.st_ctime_ns != ctime or not same_source(st, row["source_signature"]):
+        file_id, created, changed = source_metadata(src.fileno())
+        if (changed if WINDOWS else st.st_ctime_ns) != ctime or not same_source(
+            st, row["source_signature"], file_id=file_id, created_ns=created
+        ):
             raise VaultError("source_changed", "Origem alterada durante a leitura.")
 
     def _upload_fingerprint(self, src, row, ctime: int, first_volume: Path):
@@ -1077,7 +1107,7 @@ class Transfers:
             saved_ctime, digest, expected = json.loads(stored)
             if len(expected) != count:
                 raise VaultError("integrity", "Impressão digital do upload inválida.")
-            if saved_ctime == ctime:
+            if ctime is not None and saved_ctime == ctime:
                 return digest, expected, False
         else:
             with self.catalog.transaction() as db:
@@ -1138,13 +1168,16 @@ class Transfers:
         if tid not in self._auto_resumed:
             self._set_stage(tid, "preparing", "Preparando arquivo", False)
         with (
-            tempfile.TemporaryDirectory(prefix="vaultgram-volume-") as work,
-            os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src,
+            temporary_work(prefix="vaultgram-volume-") as work,
+            open_source(path) as src,
         ):
             first = os.fstat(src.fileno())
-            if not stat.S_ISREG(first.st_mode) or not same_source(first, row["source_signature"]):
+            file_id, created, changed = source_metadata(src.fileno())
+            if not stat.S_ISREG(first.st_mode) or not same_source(
+                first, row["source_signature"], file_id=file_id, created_ns=created
+            ):
                 raise VaultError("source_changed", "Origem alterada após o enfileiramento.")
-            ctime = first.st_ctime_ns
+            ctime = changed if WINDOWS else first.st_ctime_ns
             digest, expected, staged_first = self._upload_fingerprint(
                 src, row, ctime, Path(work) / "000000.vol"
             )
@@ -1307,10 +1340,12 @@ class Transfers:
 
     @contextmanager
     def _download_parent(self, row):
-        dest = Path(row["path"])
+        dest = destination.absolute(Path(row["path"]))
+        if WINDOWS and row["dest_identity"] is None:
+            raise destination.changed()
         if row["dest_root"] is not None and not dest.is_relative_to(row["dest_root"]):
             raise destination.changed()
-        with destination.directory(dest.parent.parts[1:]) as parent:
+        with destination.directory(dest.parent) as parent:
             actual = encode(destination.identity(parent))
             if row["dest_identity"] is not None and row["dest_identity"] != actual:
                 raise destination.changed()
@@ -1326,17 +1361,14 @@ class Transfers:
         name, expected = self._stage_name(row)
         with (
             self._download_parent(row) as parent,
-            destination.directory((name,), root=parent, missing=True) as stage,
+            destination.directory((name,), root=parent, missing=True, cleanup=True) as stage,
         ):
             if stage is None or not destination.private_directory(stage):
                 return
             if encode(destination.identity(stage)) != expected:
                 return
-            if destination.entry(stage, "data") is not None:
-                os.unlink("data", dir_fd=stage)
-            current = destination.entry(parent, name)
-            if current is not None and os.path.samestat(current, os.fstat(stage)):
-                os.rmdir(name, dir_fd=parent)
+            destination.verify_child(parent, name, stage)
+            destination.remove_stage(parent, name, stage)
 
     def _download(self, row) -> None:
         tid = row["id"]
@@ -1345,10 +1377,10 @@ class Transfers:
             if row["download_stage"] is None:
                 destination.absent(parent, dest.name)
                 name = f"{self._partial(row).name}.{os.urandom(8).hex()}.d"
-                os.mkdir(name, mode=0o700, dir_fd=parent)
+                destination.mkdir(parent, name, private=True)
                 with destination.directory((name,), root=parent) as stage:
                     expected = encode(destination.identity(stage))
-                    os.fsync(parent)
+                    destination.sync(parent)
                 with self.catalog.transaction() as db:
                     db.execute(
                         "UPDATE transfer SET dest_identity=?,download_stage=? WHERE id=?",
@@ -1386,23 +1418,27 @@ class Transfers:
         if existing is not None and (
             staged is None
             or not stat.S_ISREG(existing.st_mode)
-            or not os.path.samestat(existing, staged)
+            or not destination.same_entries(existing, staged)
         ):
             raise VaultError("destination_exists", "Destino já existe.")
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK
-        if existing is None:
-            flags |= os.O_RDWR | os.O_CREAT
         with (
-            tempfile.TemporaryDirectory(prefix="vaultgram-download-") as work,
-            os.fdopen(
-                os.open("data", flags, 0o600, dir_fd=stage), "rb" if existing else "r+b"
+            temporary_work(prefix="vaultgram-download-") as work,
+            (
+                destination.open_published(stage, "data")
+                if existing is not None
+                else destination.open_file(stage, "data", write=True)
             ) as out,
         ):
             info = os.fstat(out.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != (2 if existing else 1):
+            links = destination.link_count(out.fileno(), info)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or links != (2 if existing else 1)
+                or (staged is not None and not destination.same_file(out.fileno(), staged))
+            ):
                 raise destination.changed()
             if staged is None:
-                os.fsync(stage)
+                destination.sync(stage)
             if existing is not None:
                 if (
                     info.st_size != row["size"]
@@ -1417,14 +1453,7 @@ class Transfers:
                 # Bancos anteriores mantinham o parcial no próprio diretório. Leia sem alterá-lo.
                 legacy = destination.entry(parent, self._partial(row).name)
                 if legacy is not None and stat.S_ISREG(legacy.st_mode):
-                    with os.fdopen(
-                        os.open(
-                            self._partial(row).name,
-                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                            dir_fd=parent,
-                        ),
-                        "rb",
-                    ) as old:
+                    with destination.open_file(parent, self._partial(row).name) as old:
                         if stat.S_ISREG(os.fstat(old.fileno()).st_mode):
                             for volume in volumes[:checkpoint]:
                                 if not self._copy_verify(old, out, volume, total, tid):
@@ -1527,7 +1556,9 @@ class Transfers:
         name, _ = self._stage_name(row)
         destination.verify_path(dest.parent, parent)
         destination.verify_child(parent, name, stage)
-        if not already_linked and restore_mtime(fd, row["source_modified_at"]):
+        if not already_linked and restore_times(
+            fd, row["source_created_at"], row["source_modified_at"]
+        ):
             os.fsync(fd)
         with self.catalog.transaction() as db:
             self._finish(db, row["id"])
@@ -1535,19 +1566,19 @@ class Transfers:
             destination.verify_child(parent, name, stage)
             if already_linked:
                 current = destination.entry(parent, dest.name)
-                if current is None or not os.path.samestat(os.fstat(fd), current):
+                if not destination.same_file(fd, current):
                     raise destination.changed()
             else:
                 try:
-                    os.link(
-                        f"/proc/self/fd/{fd}", dest.name, dst_dir_fd=parent, follow_symlinks=True
-                    )
+                    destination.publish(fd, parent, dest.name)
                 except FileExistsError:
                     raise VaultError("destination_exists", "Destino já existe.") from None
-            os.fsync(parent)
+            if WINDOWS:
+                os.fsync(fd)
+            destination.sync(parent)
             destination.verify_path(dest.parent, parent)
             current = destination.entry(parent, dest.name)
-            if current is None or not os.path.samestat(os.fstat(fd), current):
+            if not destination.same_file(fd, current):
                 raise destination.changed()
             db.execute("UPDATE node SET opened_at=? WHERE id=?", (time.time_ns(), row["node_id"]))
             self.catalog.record(db, "open", [row["node_id"]])

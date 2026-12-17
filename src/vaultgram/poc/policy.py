@@ -10,6 +10,8 @@ AUTH = {
     "setTdlibParameters",
     "setAuthenticationPhoneNumber",
     "checkAuthenticationCode",
+    "setAuthenticationEmailAddress",
+    "checkAuthenticationEmailCode",
     "checkAuthenticationPassword",
     "close",
     "getOption",

@@ -10,6 +10,7 @@ import base64
 import getpass
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -17,36 +18,76 @@ import time
 from collections import deque
 from pathlib import Path
 
+from vaultgram.core.contracts import VaultError
+from vaultgram.local import (
+    WINDOWS,
+    app_directories,
+    is_link,
+    private_dir,
+    protect_secret,
+    publish_bytes,
+    session_directories,
+    unprotect_secret,
+)
 from vaultgram.poc.policy import Policy
 from vaultgram.poc.tdjson_ctypes import load_backend
 
-CONFIG_DIR = Path.home() / ".config" / "vaultgram"
-DATA_DIR = Path.home() / ".local" / "share" / "vaultgram"
+CONFIG_DIR, DATA_DIR, _ = app_directories()
 TIMEOUT = 120.0
+
+
+def _read_secret(path: Path) -> bytes:
+    if WINDOWS:
+        from vaultgram.winfs import read_secret
+
+        private_dir(path.parent)
+        return unprotect_secret(read_secret(path))
+    if is_link(path):
+        raise PermissionError("O arquivo de credenciais aponta para um caminho inválido.")
+    return unprotect_secret(path.read_bytes())
 
 
 def load_credentials(config_dir: Path | None = None, *, allow_env: bool = True) -> tuple[int, str]:
     if allow_env and os.environ.get("VAULTGRAM_API_ID") and os.environ.get("VAULTGRAM_API_HASH"):
         return int(os.environ["VAULTGRAM_API_ID"]), os.environ["VAULTGRAM_API_HASH"]
     path = (CONFIG_DIR if config_dir is None else config_dir) / "credentials.json"
-    if path.exists():
-        data = json.loads(path.read_text())
+    try:
+        payload = _read_secret(path)
+    except FileNotFoundError:
+        sys.exit(
+            "Credenciais ausentes. Crie api_id/api_hash em https://my.telegram.org "
+            "ou use as credenciais do perfil local."
+        )
+    try:
+        data = json.loads(payload)
         return int(data["api_id"]), data["api_hash"]
-    sys.exit(
-        "Credenciais ausentes. Crie api_id/api_hash em https://my.telegram.org e defina\n"
-        "VAULTGRAM_API_ID/VAULTGRAM_API_HASH ou grave ~/.config/vaultgram/credentials.json (0600)."
-    )
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise ValueError("Arquivo de credenciais inválido.") from None
+
+
+def _save_secret(path: Path, value: bytes, *, replace: bool) -> None:
+    private_dir(path.parent)
+    publish_bytes(path, protect_secret(value), replace=replace)
+
+
+def save_credentials(directory: Path, api_id: int, api_hash: str) -> None:
+    """Publica as credenciais completas de uma vez, com acesso restrito ao usuário."""
+    value = json.dumps({"api_id": api_id, "api_hash": api_hash}).encode()
+    _save_secret(directory / "credentials.json", value, replace=True)
 
 
 def db_key(config_dir: Path | None = None) -> str:
-    """Chave aleatória do banco local do TDLib, guardada fora do repositório (0600)."""
+    """Carrega ou publica uma única chave aleatória para o banco TDLib."""
     directory = CONFIG_DIR if config_dir is None else config_dir
     path = directory / "tdlib.key"
-    if not path.exists():
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path.write_text(base64.b64encode(secrets.token_bytes(32)).decode())
-        path.chmod(0o600)
-    return path.read_text().strip()
+    try:
+        return _read_secret(path).decode().strip()
+    except FileNotFoundError:
+        try:
+            _save_secret(path, base64.b64encode(secrets.token_bytes(32)), replace=False)
+        except FileExistsError:
+            pass  # Outro inicializador publicou a chave que ambos devem reutilizar.
+        return _read_secret(path).decode().strip()
 
 
 KEEP_UPDATES = {
@@ -60,6 +101,10 @@ KEEP_UPDATES = {
 
 def harden_permissions(paths: list[Path]) -> None:
     """Diretórios 0700 e arquivos 0600, recursivamente (sem seguir symlinks)."""
+    if WINDOWS:
+        for root in paths:
+            private_dir(root)
+        return
     for root in paths:
         if not root.exists():
             continue
@@ -82,7 +127,8 @@ class Td:
     multiplexed = True
 
     def __init__(self, backend=None, policy: Policy | None = None) -> None:
-        os.umask(0o077)  # tudo que o TDLib criar nasce sem acesso para grupo/outros
+        if not WINDOWS:
+            os.umask(0o077)  # Tudo que o TDLib criar nasce sem acesso para grupo/outros.
         self.policy = policy or Policy()
         self.harden_paths: list[Path] = []
         self._td = backend if backend is not None else load_backend()
@@ -229,6 +275,8 @@ class Td:
                 self._pump_once(step)
 
     def _track(self, msg: dict) -> None:
+        if msg["@type"] == "updateAuthorizationState":
+            self.auth_state = msg["authorization_state"]["@type"]
         if msg["@type"] == "updateConnectionState":
             self.conn_state = msg["state"]["@type"]
         if msg["@type"] == "updateFile":
@@ -302,6 +350,9 @@ class Td:
 
     def close(self) -> None:
         """Fecha o cliente e espera o flush do banco (necessário para persistir a sessão)."""
+        if getattr(self, "auth_state", None) == "authorizationStateClosed":
+            harden_permissions(self.harden_paths)
+            return
         self._send({"@type": "close"})
         try:
             self.pump_until(
@@ -322,7 +373,83 @@ class AuthError(Exception):
     pass
 
 
-RETRYABLE = {"PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PASSWORD_HASH_INVALID"}
+AUTH_FIELDS = {
+    "authorizationStateWaitPhoneNumber": (
+        "phone",
+        "setAuthenticationPhoneNumber",
+        "phone_number",
+        "Telefone (+55...): ",
+    ),
+    "authorizationStateWaitCode": (
+        "code",
+        "checkAuthenticationCode",
+        "code",
+        "Código recebido: ",
+    ),
+    "authorizationStateWaitPassword": (
+        "password",
+        "checkAuthenticationPassword",
+        "password",
+        "Senha 2FA: ",
+    ),
+    "authorizationStateWaitEmailAddress": (
+        "email",
+        "setAuthenticationEmailAddress",
+        "email_address",
+        "E-mail de autenticação: ",
+    ),
+    "authorizationStateWaitEmailCode": (
+        "email_code",
+        "checkAuthenticationEmailCode",
+        "code",
+        "Código recebido por e-mail: ",
+    ),
+}
+
+AUTH_HINTS = {
+    "phone": "Use o código do país e o DDD. Exemplo para o Brasil: +55 83 99999-0000.",
+    "code": "Confira onde o Telegram entregou seu código.",
+    "password": "Digite a senha de verificação em duas etapas da sua conta Telegram.",
+    "email": "O Telegram pediu um endereço de e-mail para verificar este acesso.",
+    "email_code": "Consulte a caixa de entrada e a pasta de spam do e-mail usado pelo Telegram.",
+}
+CODE_DELIVERY = {
+    "authenticationCodeTypeTelegramMessage": "Abra a conversa de serviço do Telegram em um dispositivo conectado.",
+    "authenticationCodeTypeSms": "Confira as mensagens SMS do telefone informado.",
+    "authenticationCodeTypeSmsWord": "Digite a palavra enviada por SMS.",
+    "authenticationCodeTypeSmsPhrase": "Digite a frase enviada por SMS.",
+    "authenticationCodeTypeCall": "Aguarde a ligação do Telegram e use o código informado.",
+    "authenticationCodeTypeFlashCall": "Use o número que apareceu na chamada perdida do Telegram.",
+    "authenticationCodeTypeMissedCall": "Use os últimos dígitos do número da chamada perdida do Telegram.",
+    "authenticationCodeTypeFragment": "O Telegram enviou o código pelo Fragment. Consulte o código lá para continuar.",
+}
+BLOCKED_STATES = {
+    "authorizationStateWaitPremiumPurchase": "O Telegram exige uma compra para este login. Resolva isso no app oficial e tente novamente.",
+    "authorizationStateWaitRegistration": "Este número ainda precisa ser cadastrado. Crie a conta no app oficial do Telegram e tente novamente.",
+    "authorizationStateWaitOtherDeviceConfirmation": "O Telegram pediu confirmação por QR. Volte e tente entrar pelo telefone da sua conta.",
+    "authorizationStateLoggingOut": "O Telegram está encerrando a sessão. Aguarde e tente novamente.",
+    "authorizationStateClosing": "A sessão está sendo fechada. Tente novamente.",
+    "authorizationStateClosed": "A sessão foi fechada. Tente novamente.",
+}
+AUTH_RETRIES = {
+    "PHONE_NUMBER_INVALID": (
+        "phone",
+        "O Telegram recusou o número. Confira o país, o DDD e o telefone.",
+    ),
+    "PHONE_CODE_INVALID": ("code", "O código é inválido. Confira e tente novamente."),
+    "PHONE_CODE_EMPTY": ("code", "Digite o código recebido."),
+    "PASSWORD_HASH_INVALID": ("password", "A senha está incorreta. Tente novamente."),
+    "EMAIL_INVALID": (
+        "email",
+        "O Telegram recusou o endereço de e-mail. Confira e tente novamente.",
+    ),
+    "EMAIL_NOT_ALLOWED": ("email", "O Telegram recusou este endereço. Tente outro e-mail."),
+    "EMAIL_CODE_INVALID": (
+        "email_code",
+        "O código do e-mail é inválido. Confira e tente novamente.",
+    ),
+    "CODE_INVALID": ("email_code", "O código do e-mail é inválido. Confira e tente novamente."),
+}
 
 
 def log(text: str) -> None:
@@ -336,31 +463,30 @@ def authenticate(
     state_timeout: float = 60.0,
     *,
     prompt=None,
+    interact=None,
     report=None,
+    check=None,
     config_dir: Path | None = None,
     data_dir: Path | None = None,
 ) -> int:
-    """Autentica e devolve quantas interações (telefone/código/senha) foram necessárias.
-
-    Só imprime nomes de estados e códigos de erro do TDLib, nunca dados digitados.
-    """
+    """Autentica e conta as entradas solicitadas. Nunca registra valores digitados."""
     directory = DATA_DIR if data_dir is None else data_dir
+    session_directories(CONFIG_DIR if config_dir is None else config_dir, directory)
     prompts = 0
-    auth_extras: set[str] = set()
-    last = "nenhum"
+    auth_extra = None
+    state = {"@type": "nenhum"}
     notify = log if report is None else report
 
-    def answer(kind: str, label: str) -> str:
-        if prompt is not None:
-            return prompt(kind).strip()
-        return (input(label) if kind == "phone" else getpass.getpass(label)).strip()
-
     def send(req: dict) -> None:
-        auth_extras.add(td._send(req))
+        nonlocal auth_extra
+        if check is not None:
+            check()
+        auth_extra = td._send(req)
 
-    def handle(st: str) -> None:
+    def handle(retry: str = "") -> None:
         nonlocal prompts
-        if st == "authorizationStateWaitTdlibParameters":
+        name = state["@type"]
+        if name == "authorizationStateWaitTdlibParameters":
             send(
                 {
                     "@type": "setTdlibParameters",
@@ -375,78 +501,116 @@ def authenticate(
                     "api_id": api_id,
                     "api_hash": api_hash,
                     "system_language_code": "pt-BR",
-                    "device_model": "VaultGram PoC",
+                    "device_model": "VaultGram",
                     "application_version": "0.0.1",
                 }
             )
-        elif st == "authorizationStateWaitPhoneNumber":
-            prompts += 1
-            send(
-                {
-                    "@type": "setAuthenticationPhoneNumber",
-                    "phone_number": answer("phone", "Telefone (+55...): "),
-                }
+            return
+        if name not in AUTH_FIELDS:
+            if name == "authorizationStateWaitOtherDeviceConfirmation" and interact is None:
+                return
+            message = BLOCKED_STATES.get(
+                name, "O Telegram pediu uma etapa de acesso indisponível nesta versão do VaultGram."
             )
-        elif st == "authorizationStateWaitCode":
-            prompts += 1
-            send(
-                {
-                    "@type": "checkAuthenticationCode",
-                    "code": answer("code", "Código recebido: "),
-                }
-            )
-        elif st == "authorizationStateWaitPassword":
-            prompts += 1
-            send(
-                {
-                    "@type": "checkAuthenticationPassword",
-                    "password": answer("password", "Senha 2FA: "),
-                }
-            )
-        elif st in ("authorizationStateClosed", "authorizationStateLoggingOut"):
-            raise AuthError(f"Sessão encerrada ({st}).")
-        elif st not in (
-            "authorizationStateReady",
-            "authorizationStateWaitOtherDeviceConfirmation",
-        ):
-            raise AuthError(f"Estado de autenticação não suportado no PoC: {st}")
+            if interact is not None:
+                raise VaultError("auth_step", message)
+            raise AuthError(f"{message} ({name})")
+        kind, request, field, label = AUTH_FIELDS[name]
+        if interact is not None:
+            hint = AUTH_HINTS[kind]
+            if kind == "code":
+                delivery = ((state.get("code_info") or {}).get("type") or {}).get("@type", "")
+                if delivery in {
+                    "authenticationCodeTypeFirebaseAndroid",
+                    "authenticationCodeTypeFirebaseIos",
+                }:
+                    raise VaultError(
+                        "auth_step",
+                        "O Telegram pediu confirmação pelo aplicativo oficial móvel. "
+                        "Abra a conta nele e tente entrar novamente.",
+                    )
+                hint = CODE_DELIVERY.get(delivery, hint)
+            value = interact(kind, f"{retry} {hint}".strip())
+        elif prompt is not None:
+            value = prompt(kind)
+        else:
+            value = (input if kind in {"phone", "email"} else getpass.getpass)(label)
+        if kind != "password":
+            value = value.strip()
+        prompts += 1
+        if kind == "email_code":
+            value = {"@type": "emailAddressAuthenticationCode", "code": value}
+        send({"@type": request, field: value})
 
     def event(msg):
-        t = msg["@type"]
-        if t == "updateAuthorizationState":
-            return ("state", msg["authorization_state"]["@type"])
-        if t == "error" and msg.get("@extra") in auth_extras:
-            return ("error", msg["code"], msg["message"])
-        if t == "updateConnectionState":
+        kind = msg["@type"]
+        if kind == "updateAuthorizationState":
+            return msg
+        if auth_extra is not None and kind in {"ok", "error"} and msg.get("@extra") == auth_extra:
+            return msg
+        if kind == "updateConnectionState":
             notify(f"conexão: {msg['state']['@type']}")
         return None
 
     notify("iniciando TDLib...")
     while True:
         try:
-            ev = td.pump_until(event, timeout=state_timeout)
+            ev = td.pump_until(event, timeout=state_timeout, check=check)
         except TimeoutError:
+            if interact is not None:
+                raise VaultError(
+                    "network",
+                    "O Telegram demorou a responder. Confira a conexão e tente novamente.",
+                ) from None
             raise AuthError(
                 f"TDLib sem resposta por {state_timeout:.0f}s. Último estado de autorização: "
-                f"{last}; conexão: {td.conn_state}. Verifique a rede ou o proxy."
+                f"{state['@type']}; conexão: {td.conn_state}. Verifique a rede ou o proxy."
             ) from None
-        if ev[0] == "error":
-            _, code, message = ev
-            notify(
-                f"erro do TDLib: {code} {message}" if report is None else f"erro do TDLib: {code}"
-            )
-            if message in RETRYABLE and last in (
-                "authorizationStateWaitCode",
-                "authorizationStateWaitPassword",
-            ):
-                handle(last)
+        if ev["@type"] == "ok":
+            auth_extra = None
+            continue
+        if ev["@type"] == "error":
+            auth_extra = None
+            code, message = ev["code"], ev["message"]
+            if report is None:
+                safe_code = message if re.fullmatch(r"[A-Z_]{1,48}", message) else ""
+                notify(f"erro do TDLib: {code} {safe_code}".rstrip())
+            else:
+                notify(f"erro do TDLib: {code}")
+            retry = AUTH_RETRIES.get(message)
+            if retry and AUTH_FIELDS.get(state["@type"], ("",))[0] == retry[0]:
+                handle(retry[1])
                 continue
-            raise AuthError(f"{code} {message}")
-        last = ev[1]
-        notify(f"estado: {last}")
-        if last == "authorizationStateReady":
+            if interact is None:
+                raise AuthError(f"{code} {message}")
+            if message in {"API_ID_INVALID", "API_ID_PUBLISHED_FLOOD"}:
+                raise VaultError(
+                    "api_credentials",
+                    "O Telegram recusou as credenciais. Confira o API ID e o API Hash no site oficial.",
+                )
+            if code == 429 or message.startswith("FLOOD_WAIT"):
+                raise VaultError(
+                    "flood_wait",
+                    "O Telegram limitou as tentativas. Aguarde antes de tentar novamente.",
+                )
+            if message in {"PHONE_CODE_EXPIRED", "EMAIL_CODE_EXPIRED", "CODE_EXPIRED"}:
+                state = {"@type": "authorizationStateWaitPhoneNumber"}
+                handle("O código expirou. Confirme o telefone para solicitar outro.")
+                continue
+            if message == "PHONE_NUMBER_BANNED":
+                raise VaultError(
+                    "auth_required",
+                    "O Telegram bloqueou esse número. Consulte o app oficial ou use sua outra conta.",
+                )
+            raise VaultError(
+                "auth_required",
+                "O Telegram recusou a autenticação. Confira os dados e tente novamente.",
+            )
+        state = ev["authorization_state"]
+        notify(f"estado: {state['@type']}")
+        if state["@type"] == "authorizationStateReady":
             return prompts
-        handle(last)
+        handle()
 
 
 def logout(td: Td, timeout: float = 60.0) -> bool:

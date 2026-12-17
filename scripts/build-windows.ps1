@@ -78,22 +78,6 @@ if (-not (Test-Path -LiteralPath $cmake)) {
 }
 $inno = Join-Path $work 'inno-6.7.1'
 $iscc = Join-Path $inno 'ISCC.exe'
-if (-not (Test-Path -LiteralPath $iscc)) {
-    Invoke-WindowsProcess $locked['innosetup-6.7.1.exe'] @(
-        '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$inno"
-    )
-}
-
-$env:VCPKG_ROOT = $vcpkg
-$vcpkgExe = Join-Path $vcpkg 'vcpkg.exe'
-if (-not (Test-Path -LiteralPath $vcpkgExe)) {
-    Invoke-Checked (Join-Path $vcpkg 'bootstrap-vcpkg.bat') @('-disableMetrics')
-}
-Invoke-Checked $vcpkgExe @('install', '--classic', 'openssl:x64-windows-static', 'zlib:x64-windows-static', 'gperf:x64-windows')
-$gperf = Join-Path $vcpkg 'installed/x64-windows/tools/gperf/gperf.exe'
-Invoke-Checked $gperf @('--version')
-$tdBuild = Join-Path $work 'td-build'
-$toolchain = Join-Path $vcpkg 'scripts/buildsystems/vcpkg.cmake'
 # Só esta pasta recém-criada alimenta o instalador.
 $stage = Join-Path $work ("stage-" + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($stage)
@@ -109,6 +93,23 @@ try {
     if ($cases.Count -ne 5 -or ($cases | Where-Object { $_.SelectSingleNode('skipped|failure|error') })) {
         throw 'Os cinco testes nativos Windows precisam passar.'
     }
+
+    if (-not (Test-Path -LiteralPath $iscc)) {
+        Invoke-WindowsProcess $locked['innosetup-6.7.1.exe'] @(
+            '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$inno"
+        )
+    }
+
+    $env:VCPKG_ROOT = $vcpkg
+    $vcpkgExe = Join-Path $vcpkg 'vcpkg.exe'
+    if (-not (Test-Path -LiteralPath $vcpkgExe)) {
+        Invoke-Checked (Join-Path $vcpkg 'bootstrap-vcpkg.bat') @('-disableMetrics')
+    }
+    Invoke-Checked $vcpkgExe @('install', '--classic', 'openssl:x64-windows-static', 'zlib:x64-windows-static', 'gperf:x64-windows')
+    $gperf = Join-Path $vcpkg 'installed/x64-windows/tools/gperf/gperf.exe'
+    Invoke-Checked $gperf @('--version')
+    $tdBuild = Join-Path $work 'td-build'
+    $toolchain = Join-Path $vcpkg 'scripts/buildsystems/vcpkg.cmake'
 
     Invoke-Checked $cmake @(
         '-S', $td, '-B', $tdBuild, '-G', 'Visual Studio 17 2022', '-A', 'x64', '-T', 'v143,version=14.44',

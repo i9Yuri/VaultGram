@@ -93,7 +93,8 @@ def test_controller_keeps_gui_and_pause_responsive_during_transfer(app, tmp_path
         release.set()
         until(app, lambda: any(s.state == "paused" for p in updates for s in p.transfers))
         controller.transfer_command("resume", (tid,))
-        until(app, lambda: any(s.state == "done" for p in updates for s in p.transfers))
+        # A finalização inclui commits duráveis no disco do runner.
+        until(app, lambda: any(s.state == "done" for p in updates for s in p.transfers), limit=15)
         controller.browse(Route("search", query="source"))
         until(app, lambda: browse[-1].route.page == "search")
         assert browse[-1].nodes[0].name == "source.bin"

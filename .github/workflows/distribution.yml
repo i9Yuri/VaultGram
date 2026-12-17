@@ -18,7 +18,7 @@ jobs:
     name: AppImage Linux x86_64
     concurrency:
       group: distribution-linux-${{ github.ref }}
-      cancel-in-progress: false
+      cancel-in-progress: true
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-22.04
     timeout-minutes: 55
@@ -32,7 +32,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends desktop-file-utils xvfb xauth libgl1 libegl1
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: native-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             dist/.build-appimage/*.tar.*
@@ -45,6 +46,17 @@ jobs:
         env:
           VAULTGRAM_BUILD_JOBS: '4'
         run: ./scripts/build-appimage.sh
+      - name: Guardar compilação Linux concluída
+        if: ${{ steps.native-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            dist/.build-appimage/*.tar.*
+            dist/.build-appimage/appimagetool
+            dist/.build-appimage/runtime
+            dist/.build-appimage/root/td
+            dist/.build-appimage/root/work/td
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
       - name: Testes nativos e verificação X11
         id: verify
         shell: bash
@@ -77,7 +89,7 @@ jobs:
     # Mantém a fila Windows enquanto o job Linux de um novo commit avança.
     concurrency:
       group: distribution-${{ github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     if: ${{ !github.event.repository.private }}
     runs-on: windows-2022
     timeout-minutes: 65

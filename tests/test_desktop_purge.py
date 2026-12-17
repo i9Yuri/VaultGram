@@ -43,7 +43,8 @@ def desktop(app, tmp_path):
         window.show()
         controller.connect_session(1)
         try:
-            until(app, lambda: controller.ready)
+            # O perfil só fica pronto depois de gravar o catálogo de teste e seus volumes.
+            until(app, lambda: controller.ready, limit=15)
             window._set_route(Route("trash"))
             until(
                 app, lambda: window._listing is not None and window._listing.route.page == "trash"

@@ -86,8 +86,10 @@ while read -r name hash url; do
   ' >"$stage/notice-files"
   test -s "$stage/notice-files"
   tar --extract --file="$archive" --no-same-owner --no-same-permissions \
-    --files-from="$stage/notice-files" -C "$stage/notices"
+    -C "$stage/notices" --files-from="$stage/notice-files"
 done <"$packaging/notices.lock"
+test -s "$stage/notices/qtbase-6.12.1/LICENSES/LGPL-3.0-only.txt"
+test -s "$stage/notices/fuse-3.15.0/LICENSE"
 fetch ICU-LICENSE.txt f3005e195ff74d8812cc1f182a1c446fab678d70a10e3dada497585befee5416 \
   https://raw.githubusercontent.com/unicode-org/icu/release-73-2/icu4c/LICENSE
 cp -- "$work/ICU-LICENSE.txt" "$stage/notices/"

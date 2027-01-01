@@ -15,7 +15,9 @@ from pathlib import Path
 
 from vaultgram.local import WINDOWS, catalog_file, lock_catalog
 
-from .contracts import Change, Node, StorageIdentity, VaultError
+from .contracts import Change, Node, OutboxEntry, StorageIdentity, SyncStateSummary, VaultError
+from .sync_v2 import ID_RE
+from .sync_v2 import name_key as sync_v2_name_key
 
 MIGRATIONS = (
     """
@@ -132,6 +134,180 @@ MIGRATIONS = (
     ALTER TABLE node ADD COLUMN telegram_message_at INTEGER;
     ALTER TABLE node ADD COLUMN integrity TEXT CHECK(integrity IN ('unknown','recorded','known'));
     """,
+    """
+    DROP VIEW IF EXISTS orphan_volume;
+    CREATE TABLE transfer_v2(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id TEXT NOT NULL CHECK(length(node_id) > 0),
+        direction TEXT NOT NULL CHECK(direction IN ('up','down')),
+        state TEXT NOT NULL CHECK(state IN ('queued','running','paused','retry','failed','done',
+                                           'cancelled')),
+        path TEXT NOT NULL, source_signature TEXT, volume_size INTEGER NOT NULL,
+        checkpoint INTEGER NOT NULL DEFAULT 0, bytes_done INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+        active_seconds REAL NOT NULL DEFAULT 0, error TEXT, command TEXT,
+        dest_root TEXT, pause_reason TEXT,
+        priority INTEGER NOT NULL DEFAULT 0, defer_count INTEGER NOT NULL DEFAULT 0,
+        upload_fingerprint TEXT, upload_manifest TEXT,
+        dest_identity TEXT, download_stage TEXT,
+        telegram_import TEXT, verified_sha256 INTEGER CHECK(verified_sha256 IN (0,1))
+    );
+    INSERT INTO transfer_v2(
+        id, node_id, direction, state, path, source_signature, volume_size, checkpoint,
+        bytes_done, attempts, retry_at, active_seconds, error, command, dest_root,
+        pause_reason, priority, defer_count, upload_fingerprint, upload_manifest,
+        dest_identity, download_stage, telegram_import, verified_sha256
+    )
+    SELECT
+        id, node_id, direction, state, path, source_signature, volume_size, checkpoint,
+        bytes_done, attempts, retry_at, active_seconds, error, command, dest_root,
+        pause_reason, priority, defer_count, upload_fingerprint, upload_manifest,
+        dest_identity, download_stage, telegram_import, verified_sha256
+    FROM transfer;
+    DROP TABLE transfer;
+    ALTER TABLE transfer_v2 RENAME TO transfer;
+    CREATE INDEX transfer_queue ON transfer(state,retry_at,id);
+    CREATE UNIQUE INDEX transfer_dest ON transfer(path) WHERE direction='down'
+      AND state IN ('queued','running','paused','retry');
+    CREATE INDEX transfer_node ON transfer(node_id);
+    CREATE TRIGGER transfer_node_fk_insert BEFORE INSERT ON transfer
+    WHEN NOT EXISTS (SELECT 1 FROM node WHERE id = NEW.node_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+    END;
+    CREATE TRIGGER transfer_node_fk_update BEFORE UPDATE OF node_id ON transfer
+    WHEN NOT EXISTS (SELECT 1 FROM node WHERE id = NEW.node_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+    END;
+
+    CREATE TABLE volume_v2(
+        node_id TEXT NOT NULL CHECK(length(node_id) > 0),
+        idx INTEGER NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, ref TEXT,
+        PRIMARY KEY(node_id,idx)
+    );
+    INSERT INTO volume_v2(node_id, idx, size, sha256, ref)
+    SELECT node_id, idx, size, sha256, ref FROM volume;
+    DROP TABLE volume;
+    ALTER TABLE volume_v2 RENAME TO volume;
+    CREATE TRIGGER volume_node_fk_insert BEFORE INSERT ON volume
+    WHEN NOT EXISTS (SELECT 1 FROM node WHERE id = NEW.node_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+    END;
+    CREATE TRIGGER volume_node_fk_update BEFORE UPDATE OF node_id ON volume
+    WHEN NOT EXISTS (SELECT 1 FROM node WHERE id = NEW.node_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+    END;
+
+    CREATE VIEW orphan_volume AS
+      SELECT t.id AS transfer_id, v.node_id, v.idx, v.size, v.sha256, v.ref,
+             (n.size + t.volume_size - 1) / t.volume_size AS total_volumes
+      FROM volume v
+      JOIN node n ON n.id=v.node_id
+      JOIN transfer t ON t.node_id=v.node_id
+      WHERE t.direction='up' AND t.state='cancelled';
+
+    ALTER TABLE node ADD COLUMN rev TEXT NOT NULL DEFAULT '';
+    ALTER TABLE node ADD COLUMN content_rev TEXT NOT NULL DEFAULT '';
+
+    CREATE TABLE sync_state(
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        mode TEXT NOT NULL DEFAULT 'single' CHECK(mode IN ('single','multi')),
+        writer_device TEXT,
+        fence_message_id INTEGER CHECK(fence_message_id IS NULL OR fence_message_id > 0),
+        fence_seq INTEGER CHECK(fence_seq IS NULL OR fence_seq > 0),
+        genesis_hash TEXT,
+        watermark_message_id INTEGER NOT NULL DEFAULT 0 CHECK(watermark_message_id >= 0),
+        last_folded_message_id INTEGER NOT NULL DEFAULT 0 CHECK(last_folded_message_id >= 0),
+        stable_horizon_message_id INTEGER NOT NULL DEFAULT 0 CHECK(stable_horizon_message_id >= 0),
+        stable_horizon_at_ns INTEGER,
+        read_only_reason TEXT,
+        dseq INTEGER NOT NULL DEFAULT 0 CHECK(dseq >= 0),
+        last_local_op_id TEXT NOT NULL DEFAULT ''
+    );
+    INSERT OR IGNORE INTO sync_state(id) VALUES(1);
+
+    CREATE TABLE sync_event(
+        message_id INTEGER PRIMARY KEY CHECK(message_id > 0),
+        op_id TEXT NOT NULL,
+        device TEXT NOT NULL,
+        dseq INTEGER NOT NULL CHECK(dseq >= 1),
+        dprev TEXT NOT NULL,
+        base INTEGER NOT NULL CHECK(base >= 1),
+        at INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        caption TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'confirmed'
+            CHECK(status IN ('confirmed','applied','duplicate','quarantined','invalid'))
+    );
+    CREATE INDEX sync_event_op_id ON sync_event(op_id);
+    CREATE INDEX sync_event_device_dseq ON sync_event(device, dseq);
+
+    CREATE TABLE sync_outbox(
+        dseq INTEGER PRIMARY KEY CHECK(dseq >= 1),
+        op_id TEXT UNIQUE NOT NULL,
+        body TEXT NOT NULL,
+        caption TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending'
+            CHECK(state IN ('pending','in_flight','uncertain','confirmed')),
+        message_id INTEGER CHECK(message_id IS NULL OR message_id > 0),
+        created_at_ns INTEGER NOT NULL
+    );
+    CREATE INDEX sync_outbox_state ON sync_outbox(state, dseq);
+
+    CREATE TABLE sync_device(
+        device TEXT PRIMARY KEY,
+        label TEXT NOT NULL DEFAULT '',
+        hello_msg INTEGER NOT NULL CHECK(hello_msg > 0),
+        dseq INTEGER NOT NULL CHECK(dseq >= 1),
+        last_op TEXT NOT NULL,
+        ack_base INTEGER NOT NULL DEFAULT 0 CHECK(ack_base >= 0),
+        status TEXT NOT NULL DEFAULT 'active'
+            CHECK(status IN ('active','quarantined','forked','retired'))
+    );
+
+    CREATE TABLE sync_quarantine(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER NOT NULL CHECK(message_id > 0),
+        device TEXT,
+        dseq INTEGER,
+        op_id TEXT,
+        reason TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL,
+        caption TEXT NOT NULL,
+        recorded_at_ns INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX sync_quarantine_msg ON sync_quarantine(message_id, reason);
+
+    CREATE TABLE sync_tombstone(
+        node_id TEXT PRIMARY KEY,
+        message_id INTEGER NOT NULL CHECK(message_id > 0),
+        parent_id TEXT,
+        volumes TEXT NOT NULL
+    );
+
+    CREATE TABLE sync_conflict(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER NOT NULL CHECK(message_id > 0),
+        op_index INTEGER NOT NULL CHECK(op_index >= 0),
+        code TEXT NOT NULL,
+        node_id TEXT,
+        detail TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE sync_checkpoint(
+        upto INTEGER PRIMARY KEY CHECK(upto > 0),
+        op_id TEXT NOT NULL,
+        device TEXT NOT NULL,
+        fence INTEGER NOT NULL CHECK(fence > 0),
+        state_hash TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        remote_message_id INTEGER CHECK(remote_message_id IS NULL OR remote_message_id > 0)
+    );
+    """,
 )
 NODE_FIELDS = tuple(f.name for f in fields(Node))
 RECORD_FIELDS = (*NODE_FIELDS, "manifest")
@@ -141,15 +317,7 @@ OPTIONAL_FIELDS = ("source_created_at", "source_modified_at", "telegram_message_
 
 
 def name_key(name: str) -> str:
-    if (
-        not isinstance(name, str)
-        or not name.strip()
-        or name in {".", ".."}
-        or any(char in name for char in ("/", "\\", "\0"))
-        or len(name) > 255
-    ):
-        raise VaultError("invalid_name", "Nome inválido.")
-    return unicodedata.normalize("NFC", name).casefold()
+    return sync_v2_name_key(name)
 
 
 def encode(value) -> str:
@@ -191,13 +359,14 @@ class Catalog:
                 self._db.executescript(
                     f"BEGIN IMMEDIATE;{MIGRATIONS[index]} PRAGMA user_version={index + 1};COMMIT;"
                 )
-            if identity is not None:
-                with self.transaction() as db:
+            with self.transaction() as db:
+                if identity is not None:
                     self.check_storage_identity(db, identity, allow_unbound=True)
                     db.execute(
                         "INSERT OR REPLACE INTO meta VALUES('identity',?)",
                         (encode(asdict(identity)),),
                     )
+                self.ensure_device_id(db)
         except BaseException:
             if hasattr(self, "_db"):
                 self._db.close()
@@ -260,6 +429,108 @@ class Catalog:
         ):
             return
         raise VaultError("config", "O catálogo não tem identidade de armazenamento comprovada.")
+
+    @staticmethod
+    def ensure_device_id(db: sqlite3.Connection) -> str:
+        row = db.execute("SELECT value FROM meta WHERE key='device_id'").fetchone()
+        if row is not None:
+            value = row[0]
+            if isinstance(value, str) and ID_RE.fullmatch(value):
+                return value
+            raise VaultError("integrity", "Identificador device_id local inválido.")
+        device_id = uuid.uuid4().hex
+        db.execute("INSERT INTO meta(key, value) VALUES('device_id', ?)", (device_id,))
+        return device_id
+
+    @property
+    def device_id(self) -> str:
+        with self.transaction() as db:
+            return self.ensure_device_id(db)
+
+    def sync_state(self) -> SyncStateSummary:
+        with self.transaction() as db:
+            device_id = self.ensure_device_id(db)
+            row = db.execute("SELECT * FROM sync_state WHERE id=1").fetchone()
+            return SyncStateSummary(
+                device_id=device_id,
+                mode=row["mode"],
+                writer_device=row["writer_device"],
+                fence_message_id=row["fence_message_id"],
+                fence_seq=row["fence_seq"],
+                genesis_hash=row["genesis_hash"],
+                watermark_message_id=row["watermark_message_id"],
+                last_folded_message_id=row["last_folded_message_id"],
+                stable_horizon_message_id=row["stable_horizon_message_id"],
+                stable_horizon_at_ns=row["stable_horizon_at_ns"],
+                read_only_reason=row["read_only_reason"],
+                dseq=row["dseq"],
+                last_local_op_id=row["last_local_op_id"],
+            )
+
+    @staticmethod
+    def next_local_dseq(db: sqlite3.Connection) -> tuple[int, str]:
+        row = db.execute("SELECT dseq, last_local_op_id FROM sync_state WHERE id=1").fetchone()
+        return row["dseq"] + 1, row["last_local_op_id"]
+
+    @staticmethod
+    def enqueue_outbox(
+        db: sqlite3.Connection,
+        *,
+        op_id: str,
+        body: str,
+        caption: str,
+        expected_dseq: int | None = None,
+        created_at_ns: int | None = None,
+    ) -> OutboxEntry:
+        if not isinstance(op_id, str) or not ID_RE.fullmatch(op_id):
+            raise VaultError("integrity", "op_id inválido para outbox.")
+        if not isinstance(body, str) or not body or not isinstance(caption, str) or not caption:
+            raise VaultError("integrity", "Corpo ou legenda inválidos para outbox.")
+        row = db.execute("SELECT dseq FROM sync_state WHERE id=1").fetchone()
+        next_dseq = row["dseq"] + 1
+        if expected_dseq is not None and expected_dseq != next_dseq:
+            raise VaultError("integrity", "Sequência local dseq divergente.")
+        created = time.time_ns() if created_at_ns is None else created_at_ns
+        db.execute(
+            "UPDATE sync_state SET dseq=?, last_local_op_id=? WHERE id=1",
+            (next_dseq, op_id),
+        )
+        db.execute(
+            "INSERT INTO sync_outbox(dseq, op_id, body, caption, state, message_id, created_at_ns) "
+            "VALUES(?, ?, ?, ?, 'pending', NULL, ?)",
+            (next_dseq, op_id, body, caption, created),
+        )
+        return OutboxEntry(
+            dseq=next_dseq,
+            op_id=op_id,
+            body=body,
+            caption=caption,
+            state="pending",
+            message_id=None,
+            created_at_ns=created,
+        )
+
+    def outbox_entries(self, *, state: str | None = None) -> list[OutboxEntry]:
+        with self.transaction() as db:
+            if state is None:
+                rows = db.execute("SELECT * FROM sync_outbox ORDER BY dseq")
+            else:
+                rows = db.execute(
+                    "SELECT * FROM sync_outbox WHERE state=? ORDER BY dseq",
+                    (state,),
+                )
+            return [
+                OutboxEntry(
+                    dseq=row["dseq"],
+                    op_id=row["op_id"],
+                    body=row["body"],
+                    caption=row["caption"],
+                    state=row["state"],
+                    message_id=row["message_id"],
+                    created_at_ns=row["created_at_ns"],
+                )
+                for row in rows
+            ]
 
     @staticmethod
     def purge_pending(db: sqlite3.Connection) -> bool:

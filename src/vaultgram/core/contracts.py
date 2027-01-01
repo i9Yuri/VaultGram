@@ -10,8 +10,79 @@ from typing import Literal, Protocol, runtime_checkable
 from vaultgram.poc.events import parse_caption
 
 STORAGE_PROTOCOL_VERSION = 1
+SYNC_PROTOCOL_VERSION = 2
 MAX_VOLUME = 2_000_000_000
 Progress = Callable[[int, int], None]
+
+SyncMode = Literal["single", "multi"]
+DeviceStatus = Literal["active", "quarantined", "forked", "retired"]
+OutboxState = Literal["pending", "in_flight", "uncertain", "confirmed"]
+
+
+@dataclass(frozen=True)
+class SyncEvent:
+    v: Literal[2]
+    t: Literal["ev"]
+    ns: str
+    op_id: str
+    device: str
+    dseq: int
+    dprev: str
+    base: int
+    at: int
+    ops: tuple[dict[str, object], ...]
+
+
+@dataclass(frozen=True)
+class SyncCheckpoint:
+    v: Literal[2]
+    t: Literal["ckpt"]
+    ns: str
+    op_id: str
+    device: str
+    upto: int
+    fence: int
+    state: dict[str, object]
+    state_hash: str
+
+
+@dataclass(frozen=True)
+class SyncFence:
+    v: Literal[2]
+    seq: int
+    prev: str
+    token: str
+    op: Literal["sync_v2_fence"]
+    device: str
+    genesis_hash: str
+
+
+@dataclass(frozen=True)
+class OutboxEntry:
+    dseq: int
+    op_id: str
+    body: str
+    caption: str
+    state: OutboxState
+    message_id: int | None
+    created_at_ns: int
+
+
+@dataclass(frozen=True)
+class SyncStateSummary:
+    device_id: str
+    mode: SyncMode
+    writer_device: str | None
+    fence_message_id: int | None
+    fence_seq: int | None
+    genesis_hash: str | None
+    watermark_message_id: int
+    last_folded_message_id: int
+    stable_horizon_message_id: int
+    stable_horizon_at_ns: int | None
+    read_only_reason: str | None
+    dseq: int
+    last_local_op_id: str
 
 
 class VaultError(Exception):

@@ -32,14 +32,14 @@ A Etapa 30 está **concluída**. O instalador Windows é sem assinatura Authenti
 ## Como retomar
 
 1. Clone o repositório GitHub em uma pasta separada do monorepo e leia este documento, o contexto e o [guia desktop](DESKTOP.md).
-2. Inicie a próxima etapa: **31.1 — Protocolo e invariantes de sincronização multidispositivo**. Preserve as tags existentes.
+2. A Etapa 31.1 está especificada em [SYNC_PROTOCOL.md](SYNC_PROTOCOL.md) e aguarda revisão antes da 31.2 (implementação em simulação). A escrita simultânea segue bloqueada até o gate da 31.3. Preserve as tags existentes.
 3. Para desenvolvimento, use Python 3.14 com `uv venv --python 3.14 .venv` e `uv pip install -e . pytest ruff`. Os scripts de distribuição ficam em `scripts/` e o workflow em `.github/workflows/distribution.yml`.
 4. Mantenha os testes com perfis temporários e transporte simulado. Preserve a política de acesso por canal, a licença e a separação dos dados pessoais.
 
 ## Roadmap restante
 
 - **30** ~~Finalizar CI e Releases~~ (concluída com `v0.0.1`).
-- **31** Sincronização multidispositivo (próximo passo: **31.1 — Protocolo e invariantes de sincronização multidispositivo**).
+- **31** Sincronização multidispositivo (31.1 especificada em [SYNC_PROTOCOL.md](SYNC_PROTOCOL.md), aguardando revisão; próximo passo: **31.2**).
 - **32** Núcleo Android.
 - **33** Interface Android Navy.
 - **34** Compilação e assinatura do APK.

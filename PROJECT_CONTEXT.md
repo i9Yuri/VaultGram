@@ -1,5 +1,9 @@
 # PROJECT_CONTEXT: VaultGram
 
+## Protocolo de sincronização multidispositivo (31.1, 2027-01-01)
+
+Especificação em [docs/SYNC_PROTOCOL.md](docs/SYNC_PROTOCOL.md): log append-only ordenado pelo `message_id` do canal, eventos v2 com `op_id`, `device_id` e âncora causal, barreira de migração v1, invariantes I1–I20 e cenários S1–S26. Aguarda revisão antes da 31.2; o escritor único e a exclusão física desabilitada continuam valendo até o gate da 31.3.
+
 ## Encerramento da Etapa 30 (CI e Releases)
 
 O [run de distribuição 50078855929](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) (commit `db17110`) foi **aprovado em Linux e Windows**, e a pre-release [`v0.0.1`](https://github.com/i9Yuri/VaultGram/releases/tag/v0.0.1) foi publicada em `2026-12-17T15:19:55Z` com os assets `VaultGram-0.0.1-linux-x86_64.AppImage`, `VaultGram-0.0.1-linux-x86_64.AppImage.sha256`, `VaultGram-0.0.1-windows-x64-setup.exe` e `VaultGram-0.0.1-windows-x64-setup.exe.sha256`. A Etapa 30 está **concluída**; o próximo passo é **31.1 — Protocolo e invariantes de sincronização multidispositivo**. A validação manual com conta real continua pendente e a exclusão física segue desabilitada. Consulte [RESUME.md](docs/RESUME.md).

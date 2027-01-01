@@ -16,6 +16,13 @@ from pathlib import Path
 from vaultgram.local import WINDOWS, catalog_file, lock_catalog
 
 from .contracts import Change, Node, OutboxEntry, StorageIdentity, SyncStateSummary, VaultError
+from .sync_engine import (
+    FoldState,
+    RawConfirmedEvent,
+    fold_events,
+    materialize_projection,
+    project_with_outbox,
+)
 from .sync_v2 import ID_RE
 from .sync_v2 import name_key as sync_v2_name_key
 
@@ -531,6 +538,66 @@ class Catalog:
                 )
                 for row in rows
             ]
+
+    def apply_sync_projection(
+        self,
+        canonical: FoldState,
+        *,
+        namespace: str,
+        chat_id: int,
+        fence_message_id: int = 1,
+    ) -> FoldState:
+        """Recalcula e materializa atomicamente a projeção especulativa com a outbox pendente."""
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT * FROM sync_outbox WHERE state != 'confirmed' ORDER BY dseq"
+            ).fetchall()
+            pending = [
+                OutboxEntry(
+                    dseq=row["dseq"],
+                    op_id=row["op_id"],
+                    body=row["body"],
+                    caption=row["caption"],
+                    state=row["state"],
+                    message_id=row["message_id"],
+                    created_at_ns=row["created_at_ns"],
+                )
+                for row in rows
+            ]
+            speculative = project_with_outbox(
+                canonical,
+                pending,
+                namespace=namespace,
+                chat_id=chat_id,
+                fence_message_id=fence_message_id,
+            )
+            materialize_projection(db, canonical, speculative)
+            return speculative
+
+    def fold_and_materialize(
+        self,
+        events: Sequence[RawConfirmedEvent],
+        *,
+        namespace: str,
+        chat_id: int,
+        fence_message_id: int = 1,
+        genesis: FoldState | None = None,
+    ) -> tuple[FoldState, FoldState]:
+        """Dobra o log confirmado e materializa a projeção especulativa no SQLite."""
+        canonical = fold_events(
+            events,
+            namespace=namespace,
+            chat_id=chat_id,
+            fence_message_id=fence_message_id,
+            genesis=genesis,
+        )
+        speculative = self.apply_sync_projection(
+            canonical,
+            namespace=namespace,
+            chat_id=chat_id,
+            fence_message_id=fence_message_id,
+        )
+        return canonical, speculative
 
     @staticmethod
     def purge_pending(db: sqlite3.Connection) -> bool:

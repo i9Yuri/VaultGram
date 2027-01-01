@@ -1,3 +1,3 @@
 rootProject.name = "vaultgram-android"
 
-include(":core")
+include(":core", ":transport")

@@ -275,13 +275,14 @@ class TransferServiceTest {
             assertFalse(eventsOrder[0].contains(largeNode))
             assertTrue(eventsOrder[1].contains(largeNode))
 
-            // Anti-inanição: defer_count >= MAX_DEFERRALS promove item grande à frente de pequeno
+            // Anti-inanição: defer_count >= MAX_DEFERRALS promove item maior à frente de menor (> fastLimit para determinismo)
+            val mediumFile = writeDeterministicFile(tempDir.resolve("medium.bin"), 250_000, seed = 8)
             val promotedLarge = transfers.enqueueUpload(largeFile, name = "large2.bin")
-            val newerSmall = transfers.enqueueUpload(smallFile, name = "small2.bin")
+            val newerMedium = transfers.enqueueUpload(mediumFile, name = "medium2.bin")
             store.db.execute("UPDATE transfer SET defer_count = ? WHERE id = ?", listOf(MAX_DEFERRALS, promotedLarge))
-            val startedNodes = ArrayList<String>()
+            val startedNodes = java.util.Collections.synchronizedList(ArrayList<String>())
             val promotedNodeId = transfers.status(promotedLarge).nodeId
-            val smallNodeId = transfers.status(newerSmall).nodeId
+            val mediumNodeId = transfers.status(newerMedium).nodeId
             transport.onSendComplete = null
             transport.onBeforeSend = { _, caption ->
                 val node = parseCaption(caption)?.getStringOrNull("u")
@@ -291,7 +292,7 @@ class TransferServiceTest {
             }
             transfers.runReady()
             assertEquals(promotedNodeId, startedNodes[0])
-            assertTrue(smallNodeId in startedNodes)
+            assertTrue(mediumNodeId in startedNodes)
         }
     }
 

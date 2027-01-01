@@ -1,5 +1,9 @@
 # PROJECT_CONTEXT: VaultGram
 
+## Arquitetura Android e vetores de interoperabilidade (32.1, 2027-01-01)
+
+Etapa 32.1 concluída ([docs/ANDROID_ARCHITECTURE.md](docs/ANDROID_ARCHITECTURE.md)): definida a stack **Kotlin + Jetpack Compose + SQLite FTS5 + TDLib 1.8.72 JNI (`arm64-v8a`)**, estrutura Gradle (`:core` JVM puro, `:platform`/`:transport`, `:app`), contrato estrito Desktop ↔ Android (code points Unicode 16.0.0, JSON canônico/Int64, legendas `VG1`, manifestos v1, volumes de 2.000.000.000 bytes, `state_hash`, travas D1–D7, `allowBackup=false`) e mapeamento Android (Keystore, SAF >2 GB em streaming, `WorkManager`/`ForegroundService`, notificações). Vetores dourados expandidos em `tests/fixtures/interop_core_golden_vectors.json` e validados por `tests/test_interop_golden_vectors.py` (sem código Kotlin, sem JDK/SDK e sem alterações em `src/`). Próximo passo: **32.2 — Gradle + `:core` codec/dobra + paridade com golden vectors**.
+
 ## Sincronização multidispositivo v2 (31.1–31.3, 2027-01-01)
 
 Etapa 31 concluída no núcleo/simulação ([docs/SYNC_PROTOCOL.md](docs/SYNC_PROTOCOL.md)): codec canônico, motor determinístico, transporte/outbox/checkpoints/travas D1–D7, suíte S1–S26 (`tests/test_sync_v2_concurrency.py`), fuzzing determinístico (1.000 agendas) e vetores canônicos Android (`tests/fixtures/sync_v2_golden_vectors.json`), com todas as invariantes I1–I20 verificadas. `mode='single'` permanece por padrão e a exclusão física segue desabilitada até a verificação de P1/P2 em conta real na Etapa 35. Próxima etapa: **32 — Núcleo Android**.

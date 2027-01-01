@@ -32,7 +32,7 @@ A Etapa 30 está **concluída**. O instalador Windows é sem assinatura Authenti
 ## Como retomar
 
 1. Clone o repositório GitHub em uma pasta separada do monorepo e leia este documento, o contexto e o [guia desktop](DESKTOP.md).
-2. A Etapa 31 (31.1, 31.2a–c e 31.3) está concluída no núcleo/simulação: protocolo em [SYNC_PROTOCOL.md](SYNC_PROTOCOL.md), invariantes I1–I20 verificadas (cenários S1–S26, fuzzing determinístico de 1.000 agendas e golden vectors em `tests/fixtures/sync_v2_golden_vectors.json`). `mode='single'` permanece por padrão e a exclusão física segue desabilitada até a verificação de P1/P2 em conta real na Etapa 35. Preserve as tags existentes.
+2. A Etapa 31 (31.1, 31.2a–c e 31.3) está concluída no núcleo/simulação: protocolo em [SYNC_PROTOCOL.md](SYNC_PROTOCOL.md), invariantes I1–I20 verificadas (cenários S1–S26, fuzzing determinístico de 1.000 agendas e golden vectors em `tests/fixtures/sync_v2_golden_vectors.json`). A Etapa **32.1** formalizou a arquitetura Android em [ANDROID_ARCHITECTURE.md](ANDROID_ARCHITECTURE.md) e expandiu os vetores de interoperabilidade em `tests/fixtures/interop_core_golden_vectors.json` (`tests/test_interop_golden_vectors.py`). `mode='single'` permanece por padrão e a exclusão física segue desabilitada até a verificação de P1/P2 em conta real na Etapa 35. Preserve as tags existentes.
 3. Para desenvolvimento, use Python 3.14 com `uv venv --python 3.14 .venv` e `uv pip install -e . pytest ruff`. Os scripts de distribuição ficam em `scripts/` e o workflow em `.github/workflows/distribution.yml`.
 4. Mantenha os testes com perfis temporários e transporte simulado. Preserve a política de acesso por canal, a licença e a separação dos dados pessoais.
 
@@ -40,7 +40,7 @@ A Etapa 30 está **concluída**. O instalador Windows é sem assinatura Authenti
 
 - **30** ~~Finalizar CI e Releases~~ (concluída com `v0.0.1`).
 - **31** ~~Sincronização multidispositivo~~ (31.1, 31.2a–c e 31.3 concluídas no núcleo/simulação com I1–I20 verificadas; `mode='single'` padrão e exclusão física desabilitada até verificação de P1/P2 em conta real na Etapa 35).
-- **32** Núcleo Android (próxima etapa).
+- **32** Núcleo Android — **32.1 concluída** ([ANDROID_ARCHITECTURE.md](ANDROID_ARCHITECTURE.md) + golden vectors); próximo passo: **32.2** (Gradle + `:core` codec/dobra + paridade com golden vectors).
 - **33** Interface Android Navy.
 - **34** Compilação e assinatura do APK.
 - **35** Validação consolidada e finalização.

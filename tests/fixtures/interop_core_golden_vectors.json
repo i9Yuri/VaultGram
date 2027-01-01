@@ -1,0 +1,1163 @@
+{
+  "version": 1,
+  "unicode_version": "16.0.0",
+  "name_keys": {
+    "valid": [
+      {
+        "input": "Café.pdf",
+        "expected": "café.pdf",
+        "expected_codepoints": 8
+      },
+      {
+        "input": "Café.pdf",
+        "expected": "café.pdf",
+        "expected_codepoints": 9
+      },
+      {
+        "input": "ação_çãõ.txt",
+        "expected": "ação_çãõ.txt",
+        "expected_codepoints": 12
+      },
+      {
+        "input": "ação_ção.txt",
+        "expected": "ação_ção.txt",
+        "expected_codepoints": 16
+      },
+      {
+        "input": "  Espaço  duplo .txt",
+        "expected": "  espaço  duplo .txt",
+        "expected_codepoints": 20
+      },
+      {
+        "input": "Straße.pdf",
+        "expected": "strasse.pdf",
+        "expected_codepoints": 10
+      },
+      {
+        "input": "STRASSE.pdf",
+        "expected": "strasse.pdf",
+        "expected_codepoints": 11
+      },
+      {
+        "input": "İstanbul.pdf",
+        "expected": "i̇stanbul.pdf",
+        "expected_codepoints": 12
+      },
+      {
+        "input": "İSTANBUL.pdf",
+        "expected": "i̇stanbul.pdf",
+        "expected_codepoints": 12
+      },
+      {
+        "input": "İstanbul.pdf",
+        "expected": "i̇stanbul.pdf",
+        "expected_codepoints": 13
+      },
+      {
+        "input": "ΌΔΟΣ_ς.txt",
+        "expected": "όδοσ_σ.txt",
+        "expected_codepoints": 10
+      },
+      {
+        "input": "ﬁle.pdf",
+        "expected": "file.pdf",
+        "expected_codepoints": 7
+      },
+      {
+        "input": "😀 Nota Final.TXT",
+        "expected": "😀 nota final.txt",
+        "expected_codepoints": 16
+      },
+      {
+        "input": "👨‍👩‍👧‍👦 Família.jpg",
+        "expected": "👨‍👩‍👧‍👦 família.jpg",
+        "expected_codepoints": 19
+      },
+      {
+        "input": "𠀀漢字.bin",
+        "expected": "𠀀漢字.bin",
+        "expected_codepoints": 7
+      },
+      {
+        "input": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
+        "expected": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
+        "expected_codepoints": 255
+      }
+    ],
+    "invalid": [
+      "",
+      "   ",
+      ".",
+      "..",
+      "a/b",
+      "a\\b",
+      "a\u0000b",
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+    ],
+    "invalid_surrogate_codepoints": [
+      55296,
+      56320,
+      57343
+    ]
+  },
+  "split_name": [
+    {
+      "input": "foto.tar.gz",
+      "expected": [
+        "foto.tar",
+        ".gz"
+      ]
+    },
+    {
+      "input": ".env",
+      "expected": [
+        ".env",
+        ""
+      ]
+    },
+    {
+      "input": "Relatório.pdf",
+      "expected": [
+        "Relatório",
+        ".pdf"
+      ]
+    },
+    {
+      "input": "arquivo.xxxxxxxxxxxxxxx",
+      "expected": [
+        "arquivo",
+        ".xxxxxxxxxxxxxxx"
+      ]
+    },
+    {
+      "input": "arquivo.xxxxxxxxxxxxxxxx",
+      "expected": [
+        "arquivo.xxxxxxxxxxxxxxxx",
+        ""
+      ]
+    },
+    {
+      "input": "doc.😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "expected": [
+        "doc",
+        ".😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+      ]
+    },
+    {
+      "input": "doc.😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "expected": [
+        "doc.😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        ""
+      ]
+    }
+  ],
+  "collision_names": [
+    {
+      "name": "Relatório.pdf",
+      "k": 2,
+      "expected": "Relatório (2).pdf"
+    },
+    {
+      "name": "Relatório.pdf",
+      "k": 10,
+      "expected": "Relatório (10).pdf"
+    },
+    {
+      "name": "Relatório.pdf",
+      "k": 100,
+      "expected": "Relatório (100).pdf"
+    },
+    {
+      "name": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀.pdf",
+      "k": 2,
+      "expected": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 (2).pdf"
+    },
+    {
+      "name": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀.pdf",
+      "k": 10,
+      "expected": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 (10).pdf"
+    },
+    {
+      "name": "𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀.tar.gz",
+      "k": 2,
+      "expected": "𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀 (2).gz"
+    },
+    {
+      "name": "𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀.tar.gz",
+      "k": 100,
+      "expected": "𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀 (100).gz"
+    }
+  ],
+  "conflict_copy_names": [
+    {
+      "name": "Relatório.pdf",
+      "device": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected": "Relatório (conflito 3b7a0c).pdf"
+    },
+    {
+      "name": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀.pdf",
+      "device": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 (conflito 3b7a0c).pdf"
+    },
+    {
+      "name": "𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀.tar.gz",
+      "device": "8c4d0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected": "𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀 (conflito 8c4d0c).gz"
+    }
+  ],
+  "canonical_json": {
+    "valid": [
+      {
+        "input": {
+          "z": 1,
+          "a": "ok",
+          "Z": 2,
+          "A": 3,
+          "_": 4,
+          "0": 5,
+          "ctrl": "\u0000\u0001\b\f\n\r\t\"\\\u001f",
+          "unicode": "Relatório ß İ 😀 𠀀"
+        },
+        "encoded": "{\"0\":5,\"A\":3,\"Z\":2,\"_\":4,\"a\":\"ok\",\"ctrl\":\"\\u0000\\u0001\\b\\f\\n\\r\\t\\\"\\\\\\u001f\",\"unicode\":\"Relatório ß İ 😀 𠀀\",\"z\":1}",
+        "sha256": "614dd1f06849c75783e94631af9ee3e3113a32c1d1bf26af84d228204f709ef5"
+      },
+      {
+        "input": {
+          "max_i64": 9223372036854775807,
+          "min_i64": -9223372036854775807,
+          "ts_ns": 1767225600000000000,
+          "msg_unit_big": 1099511627776,
+          "flag_t": true,
+          "flag_f": false,
+          "empty": null,
+          "nested": [
+            {
+              "b": 2,
+              "a": 1
+            },
+            [
+              "😀",
+              0,
+              -1
+            ]
+          ]
+        },
+        "encoded": "{\"empty\":null,\"flag_f\":false,\"flag_t\":true,\"max_i64\":9223372036854775807,\"min_i64\":-9223372036854775807,\"msg_unit_big\":1099511627776,\"nested\":[{\"a\":1,\"b\":2},[\"😀\",0,-1]],\"ts_ns\":1767225600000000000}",
+        "sha256": "3c722db15a8a55485e414439784f135dee9aa5d3f4911210774f11bb5083e49a"
+      }
+    ],
+    "invalid_raw": [
+      "{\"a\":1.5}",
+      "{\"a\":1e5}",
+      "{\"a\":-0}",
+      "{\"a\":9223372036854775808}",
+      "{\"a\":-9223372036854775808}",
+      "{\"a\":1,\"a\":2}",
+      "{\"ç\":1}",
+      "[1,2]",
+      "",
+      "﻿{\"a\":1}"
+    ]
+  },
+  "derived_ids": [
+    {
+      "tag": "collision",
+      "op_id": "00000000000000000000000000009f1c",
+      "k": 0,
+      "expected": "8aa07115eab0bd09ae86ba21e4b1dc64"
+    },
+    {
+      "tag": "collision",
+      "op_id": "00000000000000000000000000009f1c",
+      "k": 1,
+      "expected": "ef99337f88c590f951e97e7b3a45e718"
+    },
+    {
+      "tag": "collision",
+      "op_id": "00000000000000000000000000009f1c",
+      "k": 3,
+      "expected": "4d1983c76afb03ba3dee49a9907002e3"
+    },
+    {
+      "tag": "collision",
+      "op_id": "000000000000000000000000000077aa",
+      "k": 42,
+      "expected": "1c30af349e7c2afa28563e85a9c50cee"
+    },
+    {
+      "tag": "conflict",
+      "op_id": "00000000000000000000000000009f1c",
+      "k": 0,
+      "expected": "4f2c866b6928f328ddb074e942de5aae"
+    },
+    {
+      "tag": "conflict",
+      "op_id": "000000000000000000000000000077aa",
+      "k": 5,
+      "expected": "464c96d636148edaba1f7ca00b374756"
+    },
+    {
+      "tag": "conflict",
+      "op_id": "00000000000000000000000000009f1c",
+      "k": 511,
+      "expected": "edf5b233f56159bb426da7e7fa398b97"
+    },
+    {
+      "tag": "custom",
+      "op_id": "00000000000000000000000000009f1c",
+      "k": 0,
+      "expected": "b9ffa9066791f44eed9b1db11a4c74dc"
+    },
+    {
+      "tag": "custom",
+      "op_id": "000000000000000000000000000077aa",
+      "k": 42,
+      "expected": "b871df9cc72bfc1d0f0ce570d41be8ee"
+    }
+  ],
+  "captions": {
+    "volume": {
+      "upload_uuid": "0000000000000000000000000000ab12",
+      "index": 0,
+      "total": 3,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "caption": "VG1 {\"v\":1,\"u\":\"0000000000000000000000000000ab12\",\"i\":0,\"n\":3,\"h\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    "copy": {
+      "namespace": "desktop-v1",
+      "node_id": "0000000000000000000000000000ab12",
+      "index": 0,
+      "source_ref": {
+        "chat_id": -100999888,
+        "message_id": 20971520,
+        "unique_id": "AgAD_src_uid"
+      },
+      "import_key": "f41e14b3bdfb013ef2432b22dcc257936014ed46fe12e44eaf14e66aaee4e8c4",
+      "caption": "VG1 {\"h\":\"f41e14b3bdfb013ef2432b22dcc257936014ed46fe12e44eaf14e66aaee4e8c4\",\"i\":0,\"ns\":\"desktop-v1\",\"t\":\"copy\",\"u\":\"0000000000000000000000000000ab12\",\"v\":1}"
+    },
+    "manifest": {
+      "namespace": "desktop-v1",
+      "node_id": "0000000000000000000000000000ab12",
+      "body": "{\"created\":1767225600000000000,\"id\":\"0000000000000000000000000000ab12\",\"mime\":\"application/pdf\",\"name\":\"Relatório.pdf\",\"parent\":null,\"sha256\":\"138625688a876421b3ad07e0da8cd3a346c9eb261af014fcef875db49f381287\",\"size\":1024,\"src_created_ns\":1767225599000000000,\"src_modified_ns\":1767225599500000000,\"type\":\"file\",\"v\":1,\"volume_size\":2000000000,\"volumes\":[{\"chat\":-100123456,\"i\":0,\"msg\":104857600,\"sha256\":\"b80cab0bf390c23599ae55d5b713e5255b834e7fc3788a87e066eebef862511c\",\"size\":1024,\"uid\":\"uid-000000-0\"}]}",
+      "sha256": "6c84c832484ba973ff6050dc37496fc4bddfbf8daef208611ad9a9ee07e4a384",
+      "caption": "VG1 {\"h\":\"6c84c832484ba973ff6050dc37496fc4bddfbf8daef208611ad9a9ee07e4a384\",\"ns\":\"desktop-v1\",\"t\":\"manifest\",\"u\":\"0000000000000000000000000000ab12\",\"v\":1}"
+    },
+    "ops_v1": {
+      "namespace": "desktop-v1",
+      "key": "1-00000000000000000000000000009f1c",
+      "body": "{\"deleted\":[],\"nodes\":[],\"op\":\"mkdir\",\"prev\":\"\",\"seq\":1,\"token\":\"00000000000000000000000000009f1c\",\"v\":1}",
+      "sha256": "4a411ede95d62e6b5ee14f12d544897ec2b8705f8ebcb86f23edd107ca1528cd",
+      "caption": "VG1 {\"h\":\"4a411ede95d62e6b5ee14f12d544897ec2b8705f8ebcb86f23edd107ca1528cd\",\"ns\":\"desktop-v1\",\"t\":\"ops\",\"u\":\"1-00000000000000000000000000009f1c\",\"v\":1}"
+    },
+    "snapshot_v1": {
+      "namespace": "desktop-v1",
+      "key": "1-00000000000000000000000000009f1c",
+      "body": "{\"nodes\":[],\"seq\":1,\"token\":\"00000000000000000000000000009f1c\",\"v\":1}",
+      "sha256": "af7fcbb8db433d0518912566c1059ce0f6e6be9d921478966a3aeae4a89fef8d",
+      "caption": "VG1 {\"h\":\"af7fcbb8db433d0518912566c1059ce0f6e6be9d921478966a3aeae4a89fef8d\",\"ns\":\"desktop-v1\",\"t\":\"snapshot\",\"u\":\"1-00000000000000000000000000009f1c\",\"v\":1}"
+    },
+    "storage_marker": {
+      "namespace": "prod-v1",
+      "key": "identity",
+      "body": "{\"identity\":{\"chat_id\":-100555666,\"environment\":\"production\",\"namespace\":\"prod-v1\",\"protocol_version\":1},\"v\":1}",
+      "sha256": "889b3213d7ba995cad3695063deef54f4da6ffdecc22fe045c5a9d5ccf285f79",
+      "caption": "VG1 {\"h\":\"889b3213d7ba995cad3695063deef54f4da6ffdecc22fe045c5a9d5ccf285f79\",\"ns\":\"prod-v1\",\"t\":\"storage\",\"u\":\"identity\",\"v\":1}"
+    },
+    "event_v2": {
+      "namespace": "interop-v2",
+      "body": "{\"at\":1767225600000000000,\"base\":10,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000009f1c\",\"ops\":[{\"label\":\"Android Pixel\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}",
+      "caption": "VG1 {\"h\":\"3b434b60a27dafa5099dbdbf62e751f8b08f35359bddffd44814c037cbc8788e\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000009f1c\",\"v\":1}"
+    },
+    "checkpoint_v2": {
+      "namespace": "interop-v2",
+      "body": "{\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"fence\":10,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000077aa\",\"state\":{\"conflicts\":[],\"devices\":{\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\":{\"ack_base\":10,\"dseq\":1,\"hello_msg\":11,\"last_op\":\"00000000000000000000000000009f1c\",\"status\":\"active\"}},\"mode\":\"single\",\"nodes\":[],\"tombstones\":{},\"writer\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\"},\"state_hash\":\"7b69ddd922859d5c4dc1945a81e5b3b44a0639576a92487294c6ac1a7ee6cb87\",\"t\":\"ckpt\",\"upto\":11,\"v\":2}",
+      "caption": "VG1 {\"h\":\"e0bffd14226b0dc4bc2f3c16fa4f4be5ee8ff20d8e245b84401d2bfdfbffcc8c\",\"ns\":\"interop-v2\",\"t\":\"ckpt\",\"u\":\"11-000000000000000000000000000077aa\",\"v\":1}"
+    },
+    "fence_v2": {
+      "namespace": "interop-v2",
+      "body": "{\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"genesis_hash\":\"7b69ddd922859d5c4dc1945a81e5b3b44a0639576a92487294c6ac1a7ee6cb87\",\"op\":\"sync_v2_fence\",\"prev\":\"00000000000000000000000000009f1c\",\"seq\":4,\"token\":\"000000000000000000000000000077aa\",\"v\":2}",
+      "caption": "VG1 {\"h\":\"71d074031a2539afc9179eb312d31cb1d5f5115e7bc1877b4af7604cc085beb5\",\"ns\":\"interop-v2\",\"t\":\"ops\",\"u\":\"4-000000000000000000000000000077aa\",\"v\":1}"
+    }
+  },
+  "manifest_v1": {
+    "valid": [
+      {
+        "label": "single_volume_with_times",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "id": "0000000000000000000000000000ab12",
+          "size": 1024,
+          "sha256": "138625688a876421b3ad07e0da8cd3a346c9eb261af014fcef875db49f381287",
+          "volume_size": 2000000000,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 1024,
+              "sha256": "b80cab0bf390c23599ae55d5b713e5255b834e7fc3788a87e066eebef862511c",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-0"
+            }
+          ],
+          "name": "Relatório.pdf",
+          "parent": null,
+          "mime": "application/pdf",
+          "created": 1767225600000000000,
+          "src_created_ns": 1767225599000000000,
+          "src_modified_ns": 1767225599500000000
+        },
+        "canonical_json": "{\"created\":1767225600000000000,\"id\":\"0000000000000000000000000000ab12\",\"mime\":\"application/pdf\",\"name\":\"Relatório.pdf\",\"parent\":null,\"sha256\":\"138625688a876421b3ad07e0da8cd3a346c9eb261af014fcef875db49f381287\",\"size\":1024,\"src_created_ns\":1767225599000000000,\"src_modified_ns\":1767225599500000000,\"type\":\"file\",\"v\":1,\"volume_size\":2000000000,\"volumes\":[{\"chat\":-100123456,\"i\":0,\"msg\":104857600,\"sha256\":\"b80cab0bf390c23599ae55d5b713e5255b834e7fc3788a87e066eebef862511c\",\"size\":1024,\"uid\":\"uid-000000-0\"}]}",
+        "sha256": "6c84c832484ba973ff6050dc37496fc4bddfbf8daef208611ad9a9ee07e4a384",
+        "manifest_caption": "VG1 {\"h\":\"6c84c832484ba973ff6050dc37496fc4bddfbf8daef208611ad9a9ee07e4a384\",\"ns\":\"desktop-v1\",\"t\":\"manifest\",\"u\":\"0000000000000000000000000000ab12\",\"v\":1}",
+        "volume_captions": [
+          "VG1 {\"v\":1,\"u\":\"0000000000000000000000000000ab12\",\"i\":0,\"n\":1,\"h\":\"b80cab0bf390c23599ae55d5b713e5255b834e7fc3788a87e066eebef862511c\"}"
+        ]
+      },
+      {
+        "label": "three_volumes_4gb_plus_1",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "id": "0000000000000000000000000000cd34",
+          "size": 4000000001,
+          "sha256": "a0656e35933feb53c96b0fa16cb282cf94044fea1c14bab26c1ab05ea39cd92c",
+          "volume_size": 2000000000,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 2000000000,
+              "sha256": "6d54bec2f66574c56ab2ba2b886978b9297396963e90993860701d87a19258b1",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-0"
+            },
+            {
+              "i": 1,
+              "size": 2000000000,
+              "sha256": "623c58670d08613070d8e44ad780966007028b965c69f6eb86ff99ff26826ad5",
+              "chat": -100123456,
+              "msg": 105906176,
+              "uid": "uid-000000-1"
+            },
+            {
+              "i": 2,
+              "size": 1,
+              "sha256": "e38bdeb74403fe93f467f4fb34bd8e19d23caead6a1a75aaccc7dd282a1672fa",
+              "chat": -100123456,
+              "msg": 106954752,
+              "uid": "uid-000000-2"
+            }
+          ],
+          "name": "Backup.tar",
+          "parent": null,
+          "mime": "application/x-tar"
+        },
+        "canonical_json": "{\"id\":\"0000000000000000000000000000cd34\",\"mime\":\"application/x-tar\",\"name\":\"Backup.tar\",\"parent\":null,\"sha256\":\"a0656e35933feb53c96b0fa16cb282cf94044fea1c14bab26c1ab05ea39cd92c\",\"size\":4000000001,\"type\":\"file\",\"v\":1,\"volume_size\":2000000000,\"volumes\":[{\"chat\":-100123456,\"i\":0,\"msg\":104857600,\"sha256\":\"6d54bec2f66574c56ab2ba2b886978b9297396963e90993860701d87a19258b1\",\"size\":2000000000,\"uid\":\"uid-000000-0\"},{\"chat\":-100123456,\"i\":1,\"msg\":105906176,\"sha256\":\"623c58670d08613070d8e44ad780966007028b965c69f6eb86ff99ff26826ad5\",\"size\":2000000000,\"uid\":\"uid-000000-1\"},{\"chat\":-100123456,\"i\":2,\"msg\":106954752,\"sha256\":\"e38bdeb74403fe93f467f4fb34bd8e19d23caead6a1a75aaccc7dd282a1672fa\",\"size\":1,\"uid\":\"uid-000000-2\"}]}",
+        "sha256": "81b367ba41a18159fb0298cc52eea4ef14078965b8cf9c366369951c89f9fcba",
+        "manifest_caption": "VG1 {\"h\":\"81b367ba41a18159fb0298cc52eea4ef14078965b8cf9c366369951c89f9fcba\",\"ns\":\"desktop-v1\",\"t\":\"manifest\",\"u\":\"0000000000000000000000000000cd34\",\"v\":1}",
+        "volume_captions": [
+          "VG1 {\"v\":1,\"u\":\"0000000000000000000000000000cd34\",\"i\":0,\"n\":3,\"h\":\"6d54bec2f66574c56ab2ba2b886978b9297396963e90993860701d87a19258b1\"}",
+          "VG1 {\"v\":1,\"u\":\"0000000000000000000000000000cd34\",\"i\":1,\"n\":3,\"h\":\"623c58670d08613070d8e44ad780966007028b965c69f6eb86ff99ff26826ad5\"}",
+          "VG1 {\"v\":1,\"u\":\"0000000000000000000000000000cd34\",\"i\":2,\"n\":3,\"h\":\"e38bdeb74403fe93f467f4fb34bd8e19d23caead6a1a75aaccc7dd282a1672fa\"}"
+        ]
+      },
+      {
+        "label": "telegram_single_import",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "storage": "telegram",
+          "id": "0000000000000000000000000000ef56",
+          "name": "Documento Avulso.pdf",
+          "size": 524288,
+          "sha256": null,
+          "volume_size": 2000000000,
+          "import_key": "f41e14b3bdfb013ef2432b22dcc257936014ed46fe12e44eaf14e66aaee4e8c4",
+          "import_ns": "desktop-v1",
+          "telegram_date": 1767225600,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 524288,
+              "sha256": null,
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-tg-import-0"
+            }
+          ]
+        },
+        "canonical_json": "{\"id\":\"0000000000000000000000000000ef56\",\"import_key\":\"f41e14b3bdfb013ef2432b22dcc257936014ed46fe12e44eaf14e66aaee4e8c4\",\"import_ns\":\"desktop-v1\",\"name\":\"Documento Avulso.pdf\",\"sha256\":null,\"size\":524288,\"storage\":\"telegram\",\"telegram_date\":1767225600,\"type\":\"file\",\"v\":1,\"volume_size\":2000000000,\"volumes\":[{\"chat\":-100123456,\"i\":0,\"msg\":104857600,\"sha256\":null,\"size\":524288,\"uid\":\"uid-tg-import-0\"}]}",
+        "sha256": "78b0c366931796b5d366e06f63e469b9f480bde60cd9946dc3449dd867970a8b",
+        "manifest_caption": "VG1 {\"h\":\"78b0c366931796b5d366e06f63e469b9f480bde60cd9946dc3449dd867970a8b\",\"ns\":\"desktop-v1\",\"t\":\"manifest\",\"u\":\"0000000000000000000000000000ef56\",\"v\":1}",
+        "volume_captions": [
+          "VG1 {\"h\":\"f41e14b3bdfb013ef2432b22dcc257936014ed46fe12e44eaf14e66aaee4e8c4\",\"i\":0,\"ns\":\"desktop-v1\",\"t\":\"copy\",\"u\":\"0000000000000000000000000000ef56\",\"v\":1}"
+        ]
+      }
+    ],
+    "invalid": [
+      {
+        "reason": "wrong_version",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 2,
+          "type": "file",
+          "id": "0000000000000000000000000000ab12",
+          "size": 1024,
+          "sha256": "138625688a876421b3ad07e0da8cd3a346c9eb261af014fcef875db49f381287",
+          "volume_size": 2000000000,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 1024,
+              "sha256": "b80cab0bf390c23599ae55d5b713e5255b834e7fc3788a87e066eebef862511c",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-0"
+            }
+          ],
+          "name": "Relatório.pdf",
+          "parent": null,
+          "mime": "application/pdf",
+          "created": 1767225600000000000,
+          "src_created_ns": 1767225599000000000,
+          "src_modified_ns": 1767225599500000000
+        }
+      },
+      {
+        "reason": "volume_size_exceeds_max",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "id": "0000000000000000000000000000ab12",
+          "size": 1024,
+          "sha256": "138625688a876421b3ad07e0da8cd3a346c9eb261af014fcef875db49f381287",
+          "volume_size": 2000000001,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 1024,
+              "sha256": "b80cab0bf390c23599ae55d5b713e5255b834e7fc3788a87e066eebef862511c",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-0"
+            }
+          ],
+          "name": "Relatório.pdf",
+          "parent": null,
+          "mime": "application/pdf",
+          "created": 1767225600000000000,
+          "src_created_ns": 1767225599000000000,
+          "src_modified_ns": 1767225599500000000
+        }
+      },
+      {
+        "reason": "wrong_volume_count",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "id": "0000000000000000000000000000cd34",
+          "size": 4000000001,
+          "sha256": "a0656e35933feb53c96b0fa16cb282cf94044fea1c14bab26c1ab05ea39cd92c",
+          "volume_size": 2000000000,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 2000000000,
+              "sha256": "6d54bec2f66574c56ab2ba2b886978b9297396963e90993860701d87a19258b1",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-0"
+            },
+            {
+              "i": 1,
+              "size": 2000000000,
+              "sha256": "623c58670d08613070d8e44ad780966007028b965c69f6eb86ff99ff26826ad5",
+              "chat": -100123456,
+              "msg": 105906176,
+              "uid": "uid-000000-1"
+            }
+          ],
+          "name": "Backup.tar",
+          "parent": null,
+          "mime": "application/x-tar"
+        }
+      },
+      {
+        "reason": "wrong_last_volume_size",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "id": "0000000000000000000000000000cd34",
+          "size": 4000000001,
+          "sha256": "a0656e35933feb53c96b0fa16cb282cf94044fea1c14bab26c1ab05ea39cd92c",
+          "volume_size": 2000000000,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 2000000000,
+              "sha256": "6d54bec2f66574c56ab2ba2b886978b9297396963e90993860701d87a19258b1",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-0"
+            },
+            {
+              "i": 1,
+              "size": 2000000000,
+              "sha256": "623c58670d08613070d8e44ad780966007028b965c69f6eb86ff99ff26826ad5",
+              "chat": -100123456,
+              "msg": 105906176,
+              "uid": "uid-000000-1"
+            },
+            {
+              "i": 2,
+              "size": 2,
+              "sha256": "e38bdeb74403fe93f467f4fb34bd8e19d23caead6a1a75aaccc7dd282a1672fa",
+              "chat": -100123456,
+              "msg": 106954752,
+              "uid": "uid-000000-2"
+            }
+          ],
+          "name": "Backup.tar",
+          "parent": null,
+          "mime": "application/x-tar"
+        }
+      },
+      {
+        "reason": "duplicate_msg_id",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "id": "0000000000000000000000000000cd34",
+          "size": 4000000001,
+          "sha256": "a0656e35933feb53c96b0fa16cb282cf94044fea1c14bab26c1ab05ea39cd92c",
+          "volume_size": 2000000000,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 2000000000,
+              "sha256": "6d54bec2f66574c56ab2ba2b886978b9297396963e90993860701d87a19258b1",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-0"
+            },
+            {
+              "i": 1,
+              "size": 2000000000,
+              "sha256": "623c58670d08613070d8e44ad780966007028b965c69f6eb86ff99ff26826ad5",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-1"
+            },
+            {
+              "i": 2,
+              "size": 1,
+              "sha256": "e38bdeb74403fe93f467f4fb34bd8e19d23caead6a1a75aaccc7dd282a1672fa",
+              "chat": -100123456,
+              "msg": 106954752,
+              "uid": "uid-000000-2"
+            }
+          ],
+          "name": "Backup.tar",
+          "parent": null,
+          "mime": "application/x-tar"
+        }
+      },
+      {
+        "reason": "chat_mismatch",
+        "chat_id": -100777,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "id": "0000000000000000000000000000ab12",
+          "size": 1024,
+          "sha256": "138625688a876421b3ad07e0da8cd3a346c9eb261af014fcef875db49f381287",
+          "volume_size": 2000000000,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 1024,
+              "sha256": "b80cab0bf390c23599ae55d5b713e5255b834e7fc3788a87e066eebef862511c",
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-000000-0"
+            }
+          ],
+          "name": "Relatório.pdf",
+          "parent": null,
+          "mime": "application/pdf",
+          "created": 1767225600000000000,
+          "src_created_ns": 1767225599000000000,
+          "src_modified_ns": 1767225599500000000
+        }
+      },
+      {
+        "reason": "telegram_storage_without_import_key",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "storage": "telegram",
+          "id": "0000000000000000000000000000ef56",
+          "name": "Documento Avulso.pdf",
+          "size": 524288,
+          "sha256": null,
+          "volume_size": 2000000000,
+          "telegram_date": 1767225600,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 524288,
+              "sha256": null,
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-tg-import-0"
+            }
+          ]
+        }
+      },
+      {
+        "reason": "telegram_storage_with_sha256",
+        "chat_id": -100123456,
+        "manifest": {
+          "v": 1,
+          "type": "file",
+          "storage": "telegram",
+          "id": "0000000000000000000000000000ef56",
+          "name": "Documento Avulso.pdf",
+          "size": 524288,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "volume_size": 2000000000,
+          "import_key": "f41e14b3bdfb013ef2432b22dcc257936014ed46fe12e44eaf14e66aaee4e8c4",
+          "import_ns": "desktop-v1",
+          "telegram_date": 1767225600,
+          "volumes": [
+            {
+              "i": 0,
+              "size": 524288,
+              "sha256": null,
+              "chat": -100123456,
+              "msg": 104857600,
+              "uid": "uid-tg-import-0"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "volume_partitioning": {
+    "boundaries": [
+      {
+        "size": 0,
+        "volume_size": 2000000000,
+        "count": 0,
+        "sizes": []
+      },
+      {
+        "size": 1,
+        "volume_size": 2000000000,
+        "count": 1,
+        "sizes": [
+          1
+        ]
+      },
+      {
+        "size": 1999999999,
+        "volume_size": 2000000000,
+        "count": 1,
+        "sizes": [
+          1999999999
+        ]
+      },
+      {
+        "size": 2000000000,
+        "volume_size": 2000000000,
+        "count": 1,
+        "sizes": [
+          2000000000
+        ]
+      },
+      {
+        "size": 2000000001,
+        "volume_size": 2000000000,
+        "count": 2,
+        "sizes": [
+          2000000000,
+          1
+        ]
+      },
+      {
+        "size": 4000000000,
+        "volume_size": 2000000000,
+        "count": 2,
+        "sizes": [
+          2000000000,
+          2000000000
+        ]
+      },
+      {
+        "size": 4000000001,
+        "volume_size": 2000000000,
+        "count": 3,
+        "sizes": [
+          2000000000,
+          2000000000,
+          1
+        ]
+      },
+      {
+        "size": 10,
+        "volume_size": 4,
+        "count": 3,
+        "sizes": [
+          4,
+          4,
+          2
+        ]
+      }
+    ],
+    "split_and_hash": [
+      {
+        "label": "bytes_23_by_7",
+        "volume_size": 7,
+        "data_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRY=",
+        "size": 23,
+        "sha256": "f6a954a68555187d88cd9a026940d15ab2a7e24c7517d21ceeb028e93c96f318",
+        "volumes": [
+          {
+            "i": 0,
+            "size": 7,
+            "sha256": "57355ac3303c148f11aef7cb179456b9232cde33a818dfda2c2fcb9325749a6b"
+          },
+          {
+            "i": 1,
+            "size": 7,
+            "sha256": "068fe3f4798870ac810f810cfc57b64bef5f72ffbf8a99e7129cc302b588d622"
+          },
+          {
+            "i": 2,
+            "size": 7,
+            "sha256": "c809b0bdac468594ec18ee447cd07206f9ef4ab51afad0f0fe9b816d6685b107"
+          },
+          {
+            "i": 3,
+            "size": 2,
+            "sha256": "b600378ffe502ea8cfe690619c96b8fb51f512e5194d873e6e94d74aed7dbbf9"
+          }
+        ]
+      },
+      {
+        "label": "bytes_32_by_16",
+        "volume_size": 16,
+        "data_base64": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw=",
+        "size": 32,
+        "sha256": "ab5f8b5cb9435354c7b58603592d5faf081e17ceb05f7a7c67f4b666f12ca457",
+        "volumes": [
+          {
+            "i": 0,
+            "size": 16,
+            "sha256": "9c94926dfb94433e790f2c209e2633b2dd3e922b2741ac687e164d488d1ff67c"
+          },
+          {
+            "i": 1,
+            "size": 16,
+            "sha256": "635a47854379767c6429e8b9db29bbec03fa59f023f32612b7a811584b7b707b"
+          }
+        ]
+      }
+    ]
+  },
+  "sync_v2_fold_scenarios": [
+    {
+      "name": "unicode_name_collisions",
+      "namespace": "interop-v2",
+      "chat_id": -100123456,
+      "fence_message_id": 10,
+      "events": [
+        {
+          "message_id": 11,
+          "caption": "VG1 {\"h\":\"5adeb0438b6d991242b4881c93424afd1fb8a5af5bba45e96bf35361a94827dc\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000065\",\"v\":1}",
+          "body": "{\"at\":1767225600000000001,\"base\":10,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000065\",\"ops\":[{\"label\":\"Desktop\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 12,
+          "caption": "VG1 {\"h\":\"8f9b845341f813afc6fd1a189eae2b919fbfff958bc9eed12b4fe69b49f5829e\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000066\",\"v\":1}",
+          "body": "{\"at\":1767225600000000002,\"base\":11,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"00000000000000000000000000000065\",\"dseq\":2,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000066\",\"ops\":[{\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"op\":\"writer\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 13,
+          "caption": "VG1 {\"h\":\"9c3f1572fddb4a625e995fa9737c27484f99f7af6aa849fc7021a51a393e8cca\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000067\",\"v\":1}",
+          "body": "{\"at\":1767225600000000003,\"base\":12,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"00000000000000000000000000000066\",\"dseq\":3,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000067\",\"ops\":[{\"op\":\"mode\",\"value\":\"multi\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 14,
+          "caption": "VG1 {\"h\":\"674ff5d0867c868470030e8f3c7717611a70d5f99b3180c33ec071f7172f9cdd\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000000c9\",\"v\":1}",
+          "body": "{\"at\":1767225600000000004,\"base\":10,\"device\":\"8c4d0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000000c9\",\"ops\":[{\"label\":\"Android\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 15,
+          "caption": "VG1 {\"h\":\"6f7a999c2ddf511c2f81264925ffb773dd6adc5b477df1c613c5518a87c8f42b\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000068\",\"v\":1}",
+          "body": "{\"at\":1767225600000000005,\"base\":13,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"00000000000000000000000000000067\",\"dseq\":4,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000068\",\"ops\":[{\"name\":\"Straße.pdf\",\"node\":\"000000000000000000000000000003e9\",\"op\":\"mkdir\",\"parent\":null},{\"name\":\"😀 Relatório.pdf\",\"node\":\"000000000000000000000000000003eb\",\"op\":\"mkdir\",\"parent\":null}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 16,
+          "caption": "VG1 {\"h\":\"e54d7474aba8c67b03148886728b13be609ef241202d3d20c8392d3c09e783a1\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000000ca\",\"v\":1}",
+          "body": "{\"at\":1767225600000000006,\"base\":14,\"device\":\"8c4d0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000000c9\",\"dseq\":2,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000000ca\",\"ops\":[{\"name\":\"STRASSE.pdf\",\"node\":\"000000000000000000000000000003ea\",\"op\":\"mkdir\",\"parent\":null},{\"name\":\"😀 Relatório.pdf\",\"node\":\"000000000000000000000000000003ec\",\"op\":\"mkdir\",\"parent\":null}],\"t\":\"ev\",\"v\":2}"
+        }
+      ],
+      "expected_state_hash": "bc96b6d76f6213f7f246dda088616f2775799f322dafe020c7d522a2ab41c52b",
+      "expected_mode": "multi",
+      "expected_writer": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected_nodes": {
+        "000000000000000000000000000003e9": {
+          "parent_id": null,
+          "name": "Straße.pdf",
+          "trashed_at": null,
+          "rev": "00000000000000000000000000000068",
+          "content_rev": "00000000000000000000000000000068"
+        },
+        "000000000000000000000000000003ea": {
+          "parent_id": null,
+          "name": "STRASSE (2).pdf",
+          "trashed_at": null,
+          "rev": "000000000000000000000000000000ca",
+          "content_rev": "000000000000000000000000000000ca"
+        },
+        "000000000000000000000000000003eb": {
+          "parent_id": null,
+          "name": "😀 Relatório.pdf",
+          "trashed_at": null,
+          "rev": "00000000000000000000000000000068",
+          "content_rev": "00000000000000000000000000000068"
+        },
+        "000000000000000000000000000003ec": {
+          "parent_id": null,
+          "name": "😀 Relatório (2).pdf",
+          "trashed_at": null,
+          "rev": "000000000000000000000000000000ca",
+          "content_rev": "000000000000000000000000000000ca"
+        }
+      },
+      "expected_tombstones": [],
+      "expected_conflict_codes": [
+        "name_conflict",
+        "name_conflict"
+      ],
+      "expected_quarantine_reasons": []
+    },
+    {
+      "name": "cycle_content_and_relocation",
+      "namespace": "interop-v2",
+      "chat_id": -100123456,
+      "fence_message_id": 10,
+      "events": [
+        {
+          "message_id": 11,
+          "caption": "VG1 {\"h\":\"9bca1e7995e43d5c2043e40890331f5736c02a64834476e9e4acc96373df3a19\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"0000000000000000000000000000012d\",\"v\":1}",
+          "body": "{\"at\":1767225600000000001,\"base\":10,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"interop-v2\",\"op_id\":\"0000000000000000000000000000012d\",\"ops\":[{\"label\":\"Desktop\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 12,
+          "caption": "VG1 {\"h\":\"02b9aa3b677933a58e3729d9a2065423e8da255a06b576ce75864434a584495c\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"0000000000000000000000000000012e\",\"v\":1}",
+          "body": "{\"at\":1767225600000000002,\"base\":11,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"0000000000000000000000000000012d\",\"dseq\":2,\"ns\":\"interop-v2\",\"op_id\":\"0000000000000000000000000000012e\",\"ops\":[{\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"op\":\"writer\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 13,
+          "caption": "VG1 {\"h\":\"963827efbdef9813072ebda10f1255241ec46d090f5048fd482796e33b1c3b17\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"0000000000000000000000000000012f\",\"v\":1}",
+          "body": "{\"at\":1767225600000000003,\"base\":12,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"0000000000000000000000000000012e\",\"dseq\":3,\"ns\":\"interop-v2\",\"op_id\":\"0000000000000000000000000000012f\",\"ops\":[{\"op\":\"mode\",\"value\":\"multi\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 14,
+          "caption": "VG1 {\"h\":\"f828bf6ae4c61f1e0518978e3d4e6b72cf9bd2031e37186e979ed72d3100650f\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000191\",\"v\":1}",
+          "body": "{\"at\":1767225600000000004,\"base\":10,\"device\":\"8c4d0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000191\",\"ops\":[{\"label\":\"Android\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 15,
+          "caption": "VG1 {\"h\":\"3d60849ef0945049281642c36374d4c1786f8eddbbd0a312262b95349ada8b22\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000130\",\"v\":1}",
+          "body": "{\"at\":1767225600000000005,\"base\":13,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"0000000000000000000000000000012f\",\"dseq\":4,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000130\",\"ops\":[{\"name\":\"X\",\"node\":\"000000000000000000000000000007d1\",\"op\":\"mkdir\",\"parent\":null},{\"name\":\"Y\",\"node\":\"000000000000000000000000000007d2\",\"op\":\"mkdir\",\"parent\":null},{\"name\":\"P\",\"node\":\"000000000000000000000000000007d4\",\"op\":\"mkdir\",\"parent\":null},{\"name\":\"Q\",\"node\":\"000000000000000000000000000007d5\",\"op\":\"mkdir\",\"parent\":\"000000000000000000000000000007d4\"},{\"integrity\":\"known\",\"manifest\":{\"id\":\"000000000000000000000000000007d3\",\"sha256\":\"2ae4ae05ed7cba730c2a17b9e826ee3b1d70b2c2c5a22f9e10e8f8cc080cd51c\",\"size\":100,\"type\":\"file\",\"v\":1,\"volume_size\":2000000000,\"volumes\":[{\"chat\":-100123456,\"i\":0,\"msg\":104857600,\"sha256\":\"5fc73c4a51feb023c1c367ea0383eeea2f010e5975d78eef20601fabdb201d9c\",\"size\":100,\"uid\":\"uid-000000-0\"}]},\"mime\":\"text/plain\",\"name\":\"Nota.txt\",\"node\":\"000000000000000000000000000007d3\",\"op\":\"put_file\",\"parent\":null,\"telegram_message_at\":null}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 16,
+          "caption": "VG1 {\"h\":\"642f7cfb34ab4f9326f5dbed5dc62eaef9e5168ed3dea71379d5123cf8f896f5\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000131\",\"v\":1}",
+          "body": "{\"at\":1767225600000000006,\"base\":15,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"00000000000000000000000000000130\",\"dseq\":5,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000131\",\"ops\":[{\"node\":\"000000000000000000000000000007d1\",\"op\":\"move\",\"parent\":\"000000000000000000000000000007d2\"},{\"expect\":\"00000000000000000000000000000130\",\"manifest\":{\"id\":\"000000000000000000000000000007d3\",\"sha256\":\"ca4646dd00d6f0d062b4cb3b7914cf7666f494db53141db42f6ee4f174f607e2\",\"size\":200,\"type\":\"file\",\"v\":1,\"volume_size\":2000000000,\"volumes\":[{\"chat\":-100123456,\"i\":0,\"msg\":105906176,\"sha256\":\"1421f547a2e093001563152160d8b09f204cafa7c6f84f9882665d84eb4f971b\",\"size\":200,\"uid\":\"uid-000000-0\"}]},\"node\":\"000000000000000000000000000007d3\",\"op\":\"set_content\"},{\"node\":\"000000000000000000000000000007d5\",\"op\":\"trash\"},{\"node\":\"000000000000000000000000000007d4\",\"op\":\"trash\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 17,
+          "caption": "VG1 {\"h\":\"49701f278f3b7f711605feed902fb730e1d5e0c1e0db794f22f9b9ee6cc9a592\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000192\",\"v\":1}",
+          "body": "{\"at\":1767225600000000007,\"base\":15,\"device\":\"8c4d0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"00000000000000000000000000000191\",\"dseq\":2,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000192\",\"ops\":[{\"node\":\"000000000000000000000000000007d2\",\"op\":\"move\",\"parent\":\"000000000000000000000000000007d1\"},{\"expect\":\"00000000000000000000000000000130\",\"manifest\":{\"id\":\"000000000000000000000000000007d3\",\"sha256\":\"f629858fc985383e982fdbb199e1b4e434f2bb1d32aaf37316e74c94544ded1d\",\"size\":300,\"type\":\"file\",\"v\":1,\"volume_size\":2000000000,\"volumes\":[{\"chat\":-100123456,\"i\":0,\"msg\":106954752,\"sha256\":\"be62a7dab6c4397e88d91eb6965169c0070b3abc74e4d1754159eeea8fe0bf1a\",\"size\":300,\"uid\":\"uid-000000-0\"}]},\"node\":\"000000000000000000000000000007d3\",\"op\":\"set_content\"},{\"node\":\"000000000000000000000000000007d5\",\"op\":\"restore\"}],\"t\":\"ev\",\"v\":2}"
+        }
+      ],
+      "expected_state_hash": "3697371c84d4c95e4e4db7179d1636a757a0bb8db0c3fc3ab84e22951b2efbb9",
+      "expected_mode": "multi",
+      "expected_writer": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected_nodes": {
+        "000000000000000000000000000007d1": {
+          "parent_id": "000000000000000000000000000007d2",
+          "name": "X",
+          "trashed_at": null,
+          "rev": "00000000000000000000000000000131",
+          "content_rev": "00000000000000000000000000000130"
+        },
+        "000000000000000000000000000007d2": {
+          "parent_id": null,
+          "name": "Y",
+          "trashed_at": null,
+          "rev": "00000000000000000000000000000130",
+          "content_rev": "00000000000000000000000000000130"
+        },
+        "000000000000000000000000000007d3": {
+          "parent_id": null,
+          "name": "Nota.txt",
+          "trashed_at": null,
+          "rev": "00000000000000000000000000000131",
+          "content_rev": "00000000000000000000000000000131"
+        },
+        "000000000000000000000000000007d4": {
+          "parent_id": null,
+          "name": "P",
+          "trashed_at": 1767225600000000006,
+          "rev": "00000000000000000000000000000131",
+          "content_rev": "00000000000000000000000000000130"
+        },
+        "000000000000000000000000000007d5": {
+          "parent_id": null,
+          "name": "Q",
+          "trashed_at": null,
+          "rev": "00000000000000000000000000000192",
+          "content_rev": "00000000000000000000000000000130"
+        },
+        "e472b22889ebabb0a40847a8cf951ec8": {
+          "parent_id": null,
+          "name": "Nota (conflito 8c4d0c).txt",
+          "trashed_at": null,
+          "rev": "00000000000000000000000000000192",
+          "content_rev": "00000000000000000000000000000192"
+        }
+      },
+      "expected_tombstones": [],
+      "expected_conflict_codes": [
+        "move_rejected",
+        "content_conflict",
+        "restored_relocated"
+      ],
+      "expected_quarantine_reasons": []
+    },
+    {
+      "name": "single_writer_and_purge",
+      "namespace": "interop-v2",
+      "chat_id": -100123456,
+      "fence_message_id": 10,
+      "events": [
+        {
+          "message_id": 11,
+          "caption": "VG1 {\"h\":\"dcb07f3410ef3d2e201afba6068ee2a1c4e1fda1abdb6d9da7189ba37efb6237\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000001f5\",\"v\":1}",
+          "body": "{\"at\":1767225600000000001,\"base\":10,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000001f5\",\"ops\":[{\"label\":\"Desktop\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 12,
+          "caption": "VG1 {\"h\":\"9dfcb10a5aab99292de95fe8692a367e7f5b8035f229c455325ac387b41d7c4b\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000001f6\",\"v\":1}",
+          "body": "{\"at\":1767225600000000002,\"base\":11,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000001f5\",\"dseq\":2,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000001f6\",\"ops\":[{\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"op\":\"writer\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 13,
+          "caption": "VG1 {\"h\":\"4d07248342e5ead54c1d7ef35f6593d42551e7a46eaadfb2e4153e90a5b53f9f\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"00000000000000000000000000000259\",\"v\":1}",
+          "body": "{\"at\":1767225600000000003,\"base\":10,\"device\":\"8c4d0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"interop-v2\",\"op_id\":\"00000000000000000000000000000259\",\"ops\":[{\"label\":\"Android\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 14,
+          "caption": "VG1 {\"h\":\"d41143770e2b2420b957c5967e111637a5a476c4d7d95555cc042d00ac9c1b24\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"0000000000000000000000000000025a\",\"v\":1}",
+          "body": "{\"at\":1767225600000000004,\"base\":13,\"device\":\"8c4d0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"00000000000000000000000000000259\",\"dseq\":2,\"ns\":\"interop-v2\",\"op_id\":\"0000000000000000000000000000025a\",\"ops\":[{\"name\":\"Bloqueada\",\"node\":\"00000000000000000000000000000bba\",\"op\":\"mkdir\",\"parent\":null}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 15,
+          "caption": "VG1 {\"h\":\"6753855e5f5dea7159ab56df2dd56bdd24a216bc3850b9fb08e4740b951a2762\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000001f7\",\"v\":1}",
+          "body": "{\"at\":1767225600000000005,\"base\":12,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000001f6\",\"dseq\":3,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000001f7\",\"ops\":[{\"name\":\"Temp\",\"node\":\"00000000000000000000000000000bb9\",\"op\":\"mkdir\",\"parent\":null}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 16,
+          "caption": "VG1 {\"h\":\"c135f7312c240b23d1c18bf4344c8163ea515f2a55894901f793cfc909eb31be\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000001f8\",\"v\":1}",
+          "body": "{\"at\":1767225600000000006,\"base\":15,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000001f7\",\"dseq\":4,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000001f8\",\"ops\":[{\"node\":\"00000000000000000000000000000bb9\",\"op\":\"trash\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 17,
+          "caption": "VG1 {\"h\":\"cddf65e2d18963b3c02595ba7520022d3d666826b1e143357290749d0140f0aa\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000001f9\",\"v\":1}",
+          "body": "{\"at\":1767225600000000007,\"base\":16,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000001f8\",\"dseq\":5,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000001f9\",\"ops\":[{\"expect\":{\"00000000000000000000000000000bb9\":\"000000000000000000000000000001f7\"},\"nodes\":[\"00000000000000000000000000000bb9\"],\"op\":\"purge\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 18,
+          "caption": "VG1 {\"h\":\"ab5abaecc8d619f1202437ebd29e092dc5e121ec4d20920ddfb219f11aae71a8\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000001fa\",\"v\":1}",
+          "body": "{\"at\":1767225600000000008,\"base\":17,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000001f9\",\"dseq\":6,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000001fa\",\"ops\":[{\"expect\":{\"00000000000000000000000000000bb9\":\"000000000000000000000000000001f8\"},\"nodes\":[\"00000000000000000000000000000bb9\"],\"op\":\"purge\"}],\"t\":\"ev\",\"v\":2}"
+        }
+      ],
+      "expected_state_hash": "f895b68c0605bdc538dc360234c926435e1f6017801da052e138ed2e02ab0012",
+      "expected_mode": "single",
+      "expected_writer": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected_nodes": {},
+      "expected_tombstones": [
+        "00000000000000000000000000000bb9"
+      ],
+      "expected_conflict_codes": [
+        "purge_stale"
+      ],
+      "expected_quarantine_reasons": [
+        "not_writer"
+      ]
+    },
+    {
+      "name": "duplicate_and_out_of_order",
+      "namespace": "interop-v2",
+      "chat_id": -100123456,
+      "fence_message_id": 10,
+      "events": [
+        {
+          "message_id": 11,
+          "caption": "VG1 {\"h\":\"87de9873298ac66250af8535d24b814575a2506b6baa68f6f84226fa81676594\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000002bd\",\"v\":1}",
+          "body": "{\"at\":1767225600000000001,\"base\":10,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000002bd\",\"ops\":[{\"label\":\"Desktop\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 12,
+          "caption": "VG1 {\"h\":\"3107a21863f17dbc5c0889fb83047b82b2b1a7b39ef9b2e1d8aa88396d018da1\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000002be\",\"v\":1}",
+          "body": "{\"at\":1767225600000000002,\"base\":11,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000002bd\",\"dseq\":2,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000002be\",\"ops\":[{\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"op\":\"writer\"}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 13,
+          "caption": "VG1 {\"h\":\"2e5ac100312b6f3f7bf3c5a7111aa1225932d0aff2d45b2b0232a32f342cd7a3\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000002bf\",\"v\":1}",
+          "body": "{\"at\":1767225600000000003,\"base\":12,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000002be\",\"dseq\":3,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000002bf\",\"ops\":[{\"name\":\"Unica\",\"node\":\"00000000000000000000000000000fa1\",\"op\":\"mkdir\",\"parent\":null}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 14,
+          "caption": "VG1 {\"h\":\"2e5ac100312b6f3f7bf3c5a7111aa1225932d0aff2d45b2b0232a32f342cd7a3\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000002bf\",\"v\":1}",
+          "body": "{\"at\":1767225600000000003,\"base\":12,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000002be\",\"dseq\":3,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000002bf\",\"ops\":[{\"name\":\"Unica\",\"node\":\"00000000000000000000000000000fa1\",\"op\":\"mkdir\",\"parent\":null}],\"t\":\"ev\",\"v\":2}"
+        },
+        {
+          "message_id": 15,
+          "caption": "VG1 {\"h\":\"3db5bf36c29916f2c3efbe4c7bd7274d3fa2aa1ab7091286fe258da09162d323\",\"ns\":\"interop-v2\",\"t\":\"ev\",\"u\":\"000000000000000000000000000002c0\",\"v\":1}",
+          "body": "{\"at\":1767225600000000005,\"base\":13,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"000000000000000000000000000002bf\",\"dseq\":4,\"ns\":\"interop-v2\",\"op_id\":\"000000000000000000000000000002c0\",\"ops\":[{\"name\":\"Final\",\"node\":\"00000000000000000000000000000fa1\",\"op\":\"rename\"}],\"t\":\"ev\",\"v\":2}"
+        }
+      ],
+      "expected_state_hash": "d24d05bebe8054fda09e5212670e6130a82ab336f4b8c10aa962497e4833d284",
+      "expected_mode": "single",
+      "expected_writer": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected_nodes": {
+        "00000000000000000000000000000fa1": {
+          "parent_id": null,
+          "name": "Final",
+          "trashed_at": null,
+          "rev": "000000000000000000000000000002c0",
+          "content_rev": "000000000000000000000000000002bf"
+        }
+      },
+      "expected_tombstones": [],
+      "expected_conflict_codes": [],
+      "expected_quarantine_reasons": []
+    }
+  ]
+}

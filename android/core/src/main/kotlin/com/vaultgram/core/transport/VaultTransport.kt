@@ -5,6 +5,7 @@ import com.vaultgram.core.JsonObject
 import com.vaultgram.core.JsonString
 import com.vaultgram.core.MAX_METADATA_BYTES
 import com.vaultgram.core.VaultError
+import com.vaultgram.core.parseCaption
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -132,4 +133,48 @@ interface VaultTransport {
     ): RemoteDocument {
         throw VaultError("unsupported", "Cópia remota não suportada por este transporte.")
     }
+}
+
+private val TELEGRAM_PROTOCOL_PREFIX = Regex("^VG[0-9]+ ")
+
+fun telegramDocumentKind(caption: String): String {
+    if (!TELEGRAM_PROTOCOL_PREFIX.containsMatchIn(caption)) {
+        return "document"
+    }
+    val cap = parseCaption(caption)
+    return if (cap != null && cap.getStringOrNull("t") == "manifest") "manifest" else "protocol"
+}
+
+data class TelegramSource(
+    val chatId: Long,
+    val title: String,
+    val protectedContent: Boolean = false,
+)
+
+data class TelegramDocument(
+    val ref: MessageRef,
+    val name: String,
+    val size: Long?,
+    val date: Long?,
+    val mime: String?,
+    val caption: String = "",
+    val protectedContent: Boolean = false,
+    val canBeCopied: Boolean = true,
+    val canBeSaved: Boolean = true,
+) {
+    val kind: String
+        get() = telegramDocumentKind(caption)
+}
+
+data class TelegramPage(
+    val documents: List<TelegramDocument>,
+    val nextCursor: Long? = null,
+)
+
+interface TelegramImportTransport : VaultTransport {
+    fun resolveImportSource(address: String): TelegramSource
+
+    fun importDocuments(chatId: Long, query: String = "", cursor: Long = 0L): TelegramPage
+
+    fun readImportManifest(expected: TelegramDocument, maxBytes: Int = MAX_METADATA_BYTES): ByteArray
 }

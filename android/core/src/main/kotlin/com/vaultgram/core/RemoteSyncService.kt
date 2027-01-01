@@ -5,6 +5,7 @@ import com.vaultgram.core.transport.MessageRef
 import com.vaultgram.core.transport.RemoteDocument
 import com.vaultgram.core.transport.TransferControl
 import com.vaultgram.core.transport.VaultTransport
+import java.io.InputStream
 import java.security.SecureRandom
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -42,9 +43,12 @@ class RemoteSyncService(
 ) {
     private val lock = ReentrantLock()
 
+    internal val clockNsProvider: () -> Long
+        get() = clockNs
+
     private fun nowSeconds(): Double = clockNs().toDouble() / 1_000_000_000.0
 
-    private fun blockedUntilSeconds(tx: VaultSqlDatabase): Double {
+    internal fun blockedUntilSeconds(tx: VaultSqlDatabase): Double {
         val raw = tx.queryOne("SELECT value FROM meta WHERE key = 'flood_until'") { it.getString(0) }
         return raw?.toDoubleOrNull() ?: 0.0
     }
@@ -117,7 +121,7 @@ class RemoteSyncService(
         return doc
     }
 
-    private fun publicationControl(caption: String, control: TransferControl): TransferControl {
+    internal fun publicationControl(caption: String, control: TransferControl): TransferControl {
         val key = parseCaption(caption)?.getStringOrNull("u") ?: ""
         return TransferControl(
             onProgress = control.onProgress,
@@ -166,6 +170,7 @@ class RemoteSyncService(
 
         var found = if (existingMarker != null) find(caption, control) else null
         if (found == null) {
+            control.checkCancelled()
             val flightVal = flightValue ?: parseCaption(caption)?.getStringOrNull("u") ?: ""
             catalog.transaction { tx ->
                 tx.execute(
@@ -203,6 +208,39 @@ class RemoteSyncService(
             tx.execute("DELETE FROM meta WHERE key = ?", listOf("flight:$caption"))
         }
         return ref
+    }
+
+    internal fun sendStream(
+        fileName: String,
+        content: () -> InputStream,
+        size: Long,
+        caption: String,
+        control: TransferControl = TransferControl(),
+    ): RemoteDocument = call {
+        transport.sendDocument(
+            fileName = fileName,
+            content = content,
+            size = size,
+            caption = caption,
+            control = publicationControl(caption, control),
+        )
+    }
+
+    internal fun publishManifest(
+        nodeId: String,
+        manifest: JsonObject,
+        control: TransferControl = TransferControl(),
+    ): MessageRef {
+        ManifestV1.validateJson(manifest, chatId = config.chatId)
+        val raw = CanonicalJson.encodeBytes(manifest)
+        val caption = manifestCaption(config.namespace, nodeId, sha256Hex(raw))
+        return publishRaw(
+            raw = raw,
+            caption = caption,
+            fileName = "manifest.$nodeId.json",
+            control = control,
+            flightValue = nodeId,
+        )
     }
 
     fun isSyncV2Active(): Boolean = catalog.transaction { tx ->
@@ -309,7 +347,7 @@ class RemoteSyncService(
         return state
     }
 
-    private fun enqueueEventInTx(
+    internal fun enqueueEventInTx(
         tx: VaultSqlDatabase,
         ops: List<JsonObject>,
         atNs: Long? = null,
@@ -366,7 +404,7 @@ class RemoteSyncService(
         )
     }
 
-    private fun reprojectLocal(): FoldState = catalog.transaction { tx ->
+    internal fun reprojectLocal(): FoldState = catalog.transaction { tx ->
         data class SyncMeta(val fenceMsg: Long, val lastFolded: Long, val readOnlyReason: String?)
 
         val meta = tx.queryOne(

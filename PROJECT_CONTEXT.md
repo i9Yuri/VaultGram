@@ -1,5 +1,9 @@
 # PROJECT_CONTEXT: VaultGram
 
+## Núcleo Android `:core` completo (32.3, 2027-01-01)
+
+Etapa **32.3 concluída** (`android/:core` completo em Kotlin/JVM): SQLite v13 FTS5, streaming 1 MiB, transporte/Sync v2, travas D1–D7, fila inteligente (`TransferService` com `remote_removed` e `put_file` atômico), importação server-side (`TelegramImportService`) e fachada `VaultCoreService`, mantendo `mode='single'` padrão e exclusão física desabilitada. Próximo passo: **32.4 — Camada de plataforma Android (`:platform`/`:transport`)**.
+
 ## Arquitetura Android e vetores de interoperabilidade (32.1, 2027-01-01)
 
 Etapa 32.1 concluída ([docs/ANDROID_ARCHITECTURE.md](docs/ANDROID_ARCHITECTURE.md)): definida a stack **Kotlin + Jetpack Compose + SQLite FTS5 + TDLib 1.8.72 JNI (`arm64-v8a`)**, estrutura Gradle (`:core` JVM puro, `:platform`/`:transport`, `:app`), contrato estrito Desktop ↔ Android (code points Unicode 16.0.0, JSON canônico/Int64, legendas `VG1`, manifestos v1, volumes de 2.000.000.000 bytes, `state_hash`, travas D1–D7, `allowBackup=false`) e mapeamento Android (Keystore, SAF >2 GB em streaming, `WorkManager`/`ForegroundService`, notificações). Vetores dourados expandidos em `tests/fixtures/interop_core_golden_vectors.json` e validados por `tests/test_interop_golden_vectors.py` (sem código Kotlin, sem JDK/SDK e sem alterações em `src/`). Próximo passo: **32.2 — Gradle + `:core` codec/dobra + paridade com golden vectors**.

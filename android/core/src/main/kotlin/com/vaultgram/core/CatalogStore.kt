@@ -385,6 +385,17 @@ data class TrashRetention(
         get() = remainingNs == 0L
 }
 
+data class CatalogChange(
+    val nodeId: String,
+    val action: String,
+    val value: Any? = null,
+)
+
+data class FileFacts(
+    val volumeCount: Int?,
+    val verifiedDownload: Boolean,
+)
+
 data class SyncEventRow(
     val messageId: Long,
     val opId: String,
@@ -498,6 +509,116 @@ class CatalogStore(
         } ?: run {
             requireNode(tx, nodeId, visible = false)
             null
+        }
+    }
+
+    fun fileFacts(nodeId: String): FileFacts = db.inTransaction { tx ->
+        val manifestRaw = tx.queryOne("SELECT manifest FROM node WHERE id = ?", listOf(nodeId)) { c ->
+            c.getString(0)
+        }
+        if (manifestRaw == null) {
+            requireNode(tx, nodeId, visible = false)
+            return@inTransaction FileFacts(volumeCount = null, verifiedDownload = false)
+        }
+        val volumeCount = CanonicalJson.decode(manifestRaw).requireArray("volumes").elements.size
+        val verified = tx.queryOne(
+            "SELECT 1 FROM transfer WHERE node_id = ? AND direction = 'down' AND state = 'done' " +
+                "AND verified_sha256 IS NOT 0 LIMIT 1",
+            listOf(nodeId),
+        ) { it.getInt(0) } != null
+        FileFacts(volumeCount = volumeCount, verifiedDownload = verified)
+    }
+
+    fun mkdirLocal(
+        name: String,
+        parentId: String? = null,
+        id: String = randomHexId32(),
+        nowNs: Long = currentTimeNs(),
+    ): String = db.inTransaction { tx ->
+        requirePurgeTombstoneInTx(tx)
+        val nodeId = createNodeInTx(tx, name = name, parentId = parentId, id = id, nowNs = nowNs)
+        recordJournalInTx(tx, "mkdir", listOf(nodeId))
+        nodeId
+    }
+
+    fun changeLocal(
+        changes: List<CatalogChange>,
+        nowNs: Long = currentTimeNs(),
+    ) {
+        if (changes.isEmpty()) return
+        db.inTransaction { tx ->
+            requirePurgeTombstoneInTx(tx)
+            for (change in changes) {
+                applyChangeInTx(tx, change, nowNs)
+            }
+            recordJournalInTx(tx, "batch", changes.map { it.nodeId }.distinct())
+        }
+    }
+
+    private fun applyChangeInTx(tx: VaultSqlDatabase, change: CatalogChange, nowNs: Long) {
+        val action = change.action
+        val row = requireNode(tx, change.nodeId, visible = action != "restore")
+        try {
+            when (action) {
+                "rename" -> {
+                    val newName = change.value as? String
+                        ?: throw VaultError("invalid_name", "Nome inválido.")
+                    tx.execute(
+                        "UPDATE node SET name = ?, name_key = ?, modified_at = ? WHERE id = ?",
+                        listOf(newName, nameKey(newName), nowNs, change.nodeId),
+                    )
+                }
+                "move" -> {
+                    val dest = change.value as? String
+                    if (change.value != null && dest == null) {
+                        throw VaultError("invalid_change", "Destino inválido.")
+                    }
+                    requireParent(tx, dest)
+                    if (dest != null && dest in subtreeInTx(tx, change.nodeId)) {
+                        throw VaultError("cycle", "Mover o objeto criaria um ciclo.")
+                    }
+                    tx.execute(
+                        "UPDATE node SET parent_id = ?, modified_at = ? WHERE id = ?",
+                        listOf(dest, nowNs, change.nodeId),
+                    )
+                }
+                "trash" -> {
+                    tx.execute(
+                        "UPDATE node SET trashed_at = ?, modified_at = ? WHERE id = ?",
+                        listOf(nowNs, nowNs, change.nodeId),
+                    )
+                }
+                "restore" -> {
+                    if (row.trashedAt == null || row.state != "ready") {
+                        throw VaultError("invalid_state", "Objeto fora da lixeira.")
+                    }
+                    requireParent(tx, row.parentId)
+                    tx.execute(
+                        "UPDATE node SET trashed_at = NULL, modified_at = ? WHERE id = ?",
+                        listOf(nowNs, change.nodeId),
+                    )
+                }
+                "favorite" -> {
+                    val fav = change.value as? Boolean
+                        ?: throw VaultError("invalid_change", "Alteração inválida.")
+                    tx.execute(
+                        "UPDATE node SET favorite = ? WHERE id = ?",
+                        listOf(if (fav) 1L else 0L, change.nodeId),
+                    )
+                }
+                "open" -> {
+                    tx.execute(
+                        "UPDATE node SET opened_at = ? WHERE id = ?",
+                        listOf(nowNs, change.nodeId),
+                    )
+                }
+                else -> throw VaultError("invalid_change", "Alteração inválida.")
+            }
+        } catch (exc: SqlConstraintException) {
+            if (isSiblingConflict(exc)) {
+                throw VaultError("name_conflict", "Nome em conflito na pasta.")
+            }
+            throw exc
         }
     }
 
@@ -624,6 +745,131 @@ class CatalogStore(
         } ?: throw VaultError("integrity", "Registro sync_state ausente.")
 
     internal fun ensureDeviceIdInTx(tx: VaultSqlDatabase): String = ensureDeviceId(tx)
+
+    internal fun requireNodeInTx(tx: VaultSqlDatabase, nodeId: String, visible: Boolean = false): CatalogNode =
+        requireNode(tx, nodeId, visible = visible)
+
+    internal fun requireParentInTx(tx: VaultSqlDatabase, parentId: String?) =
+        requireParent(tx, parentId)
+
+    internal fun subtreeInTx(tx: VaultSqlDatabase, nodeId: String): List<String> =
+        tx.query(
+            "WITH RECURSIVE tree(id) AS (" +
+                "SELECT ? UNION ALL " +
+                "SELECT n.id FROM node n JOIN tree ON n.parent_id = tree.id" +
+                ") SELECT id FROM tree",
+            listOf(nodeId),
+        ) { c -> c.getString(0)!! }
+
+    internal fun requirePurgeTombstoneInTx(tx: VaultSqlDatabase) {
+        val active = tx.queryOne(
+            "SELECT 1 FROM purge_job WHERE state IN ('reserved', 'tombstone') LIMIT 1",
+        ) { it.getInt(0) }
+        if (active != null) {
+            throw VaultError(
+                "purge_pending",
+                "Aguarde a confirmação da exclusão no catálogo remoto.",
+            )
+        }
+    }
+
+    internal fun createNodeInTx(
+        tx: VaultSqlDatabase,
+        name: String,
+        parentId: String?,
+        id: String = randomHexId32(),
+        size: Long? = null,
+        mime: String? = null,
+        sourceCreatedAt: Long? = null,
+        sourceModifiedAt: Long? = null,
+        nowNs: Long = currentTimeNs(),
+    ): String {
+        requireParent(tx, parentId)
+        val key = nameKey(name)
+        val isFile = size != null
+        try {
+            tx.execute(
+                "INSERT INTO node(" +
+                    "id, parent_id, kind, name, name_key, size, sha256, mime, state, manifest, " +
+                    "favorite, trashed_at, created_at, modified_at, opened_at, " +
+                    "source_created_at, source_modified_at" +
+                    ") VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, NULL, ?, ?, NULL, ?, ?)",
+                listOf(
+                    id,
+                    parentId,
+                    if (isFile) "file" else "folder",
+                    name,
+                    key,
+                    size,
+                    mime,
+                    if (isFile) "uploading" else "ready",
+                    nowNs,
+                    nowNs,
+                    sourceCreatedAt,
+                    sourceModifiedAt,
+                ),
+            )
+        } catch (exc: SqlConstraintException) {
+            if (isSiblingConflict(exc)) {
+                throw VaultError("name_conflict", "Nome em conflito na pasta.")
+            }
+            throw exc
+        }
+        return id
+    }
+
+    internal fun recordJournalInTx(
+        tx: VaultSqlDatabase,
+        op: String,
+        nodeIds: List<String>,
+        deleted: List<String> = emptyList(),
+        tokenGenerator: () -> String = ::randomHexId32,
+    ) {
+        val nodeObjects = nodeIds.distinct().map { nid ->
+            tx.queryOne("SELECT * FROM node WHERE id = ?", listOf(nid)) { c ->
+                val manifestRaw = c.getString("manifest")
+                JsonObject(
+                    mapOf(
+                        "created_at" to JsonInt(c.getLong("created_at")),
+                        "favorite" to JsonBool(c.getInt("favorite") != 0),
+                        "id" to JsonString(c.getString("id")!!),
+                        "integrity" to (c.getString("integrity")?.let(::JsonString) ?: JsonNull),
+                        "kind" to JsonString(c.getString("kind")!!),
+                        "manifest" to (manifestRaw?.let(::JsonString) ?: JsonNull),
+                        "mime" to (c.getString("mime")?.let(::JsonString) ?: JsonNull),
+                        "modified_at" to JsonInt(c.getLong("modified_at")),
+                        "name" to JsonString(c.getString("name")!!),
+                        "opened_at" to (c.getLongOrNull("opened_at")?.let(::JsonInt) ?: JsonNull),
+                        "parent_id" to (c.getString("parent_id")?.let(::JsonString) ?: JsonNull),
+                        "sha256" to (c.getString("sha256")?.let(::JsonString) ?: JsonNull),
+                        "size" to (c.getLongOrNull("size")?.let(::JsonInt) ?: JsonNull),
+                        "source_created_at" to (c.getLongOrNull("source_created_at")?.let(::JsonInt) ?: JsonNull),
+                        "source_modified_at" to (c.getLongOrNull("source_modified_at")?.let(::JsonInt) ?: JsonNull),
+                        "state" to JsonString(c.getString("state")!!),
+                        "telegram_message_at" to (c.getLongOrNull("telegram_message_at")?.let(::JsonInt) ?: JsonNull),
+                        "trashed_at" to (c.getLongOrNull("trashed_at")?.let(::JsonInt) ?: JsonNull),
+                    ),
+                )
+            } ?: throw VaultError("not_found", "Objeto não encontrado.")
+        }
+        val payload = CanonicalJson.encode(
+            JsonObject(
+                mapOf(
+                    "deleted" to JsonArray(deleted.map(::JsonString)),
+                    "nodes" to JsonArray(nodeObjects),
+                ),
+            ),
+        )
+        val head = tx.queryOne("SELECT seq, token FROM journal ORDER BY seq DESC LIMIT 1") { c ->
+            c.getLong(0) to (c.getString(1) ?: "")
+        }
+        val seq = (head?.first ?: 0L) + 1L
+        val prev = head?.second ?: ""
+        tx.execute(
+            "INSERT INTO journal(seq, token, prev, op, payload) VALUES(?, ?, ?, ?, ?)",
+            listOf(seq, tokenGenerator(), prev, op, payload),
+        )
+    }
 
     internal fun requirePurgeIdleInTx(tx: VaultSqlDatabase) {
         val active = tx.queryOne(
@@ -1362,5 +1608,17 @@ class CatalogStore(
         }
 
         private fun currentTimeNs(): Long = System.currentTimeMillis() * 1_000_000L
+
+        private fun isSiblingConflict(exc: SqlConstraintException): Boolean {
+            val msg = exc.message ?: return false
+            return msg.contains("sibling", ignoreCase = true) ||
+                (msg.contains("UNIQUE", ignoreCase = true) && msg.contains("parent_id", ignoreCase = true))
+        }
+
+        private fun randomHexId32(): String {
+            val bytes = ByteArray(16)
+            SECURE_RANDOM.nextBytes(bytes)
+            return bytesToHex(bytes)
+        }
     }
 }

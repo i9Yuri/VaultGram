@@ -40,7 +40,7 @@ A Etapa 30 está **concluída**. O instalador Windows é sem assinatura Authenti
 
 - **30** ~~Finalizar CI e Releases~~ (concluída com `v0.0.1`).
 - **31** ~~Sincronização multidispositivo~~ (31.1, 31.2a–c e 31.3 concluídas no núcleo/simulação com I1–I20 verificadas; `mode='single'` padrão e exclusão física desabilitada até verificação de P1/P2 em conta real na Etapa 35).
-- **32** Núcleo Android — **32.1 concluída** ([ANDROID_ARCHITECTURE.md](ANDROID_ARCHITECTURE.md) + golden vectors); próximo passo: **32.2** (Gradle + `:core` codec/dobra + paridade com golden vectors).
+- **32** Núcleo Android — **32.1–32.3 concluídas** (`android/:core` completo em Kotlin/JVM: codec/dobra, SQLite v13 FTS5, Sync v2, `OrphanGuard`, `TransferService`, `TelegramImportService` e fachada `VaultCoreService`); próximo passo: **32.4 — Camada de plataforma Android (`:platform`/`:transport`)**.
 - **33** Interface Android Navy.
 - **34** Compilação e assinatura do APK.
 - **35** Validação consolidada e finalização.

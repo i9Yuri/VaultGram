@@ -615,12 +615,47 @@ class CatalogStore(
     }
 
     fun nextLocalDseq(): Pair<Long, String> = db.inTransaction { tx ->
+        nextLocalDseqInTx(tx)
+    }
+
+    internal fun nextLocalDseqInTx(tx: VaultSqlDatabase): Pair<Long, String> =
         tx.queryOne("SELECT dseq, last_local_op_id FROM sync_state WHERE id = 1") { c ->
             (c.getLong("dseq") + 1L) to (c.getString("last_local_op_id") ?: "")
         } ?: throw VaultError("integrity", "Registro sync_state ausente.")
+
+    internal fun ensureDeviceIdInTx(tx: VaultSqlDatabase): String = ensureDeviceId(tx)
+
+    internal fun requirePurgeIdleInTx(tx: VaultSqlDatabase) {
+        val active = tx.queryOne(
+            "SELECT 1 FROM purge_job WHERE state NOT IN ('done', 'rejected') LIMIT 1",
+        ) { it.getInt(0) }
+        if (active != null) {
+            throw VaultError(
+                "purge_pending",
+                "Conclua o lote pendente antes de excluir ou recuperar itens.",
+            )
+        }
     }
 
     fun enqueueOutbox(
+        opId: String,
+        body: String,
+        caption: String,
+        expectedDseq: Long? = null,
+        createdAtNs: Long = currentTimeNs(),
+    ): OutboxEntry = db.inTransaction { tx ->
+        enqueueOutboxInTx(
+            tx = tx,
+            opId = opId,
+            body = body,
+            caption = caption,
+            expectedDseq = expectedDseq,
+            createdAtNs = createdAtNs,
+        )
+    }
+
+    internal fun enqueueOutboxInTx(
+        tx: VaultSqlDatabase,
         opId: String,
         body: String,
         caption: String,
@@ -633,36 +668,34 @@ class CatalogStore(
         if (body.isEmpty() || caption.isEmpty()) {
             throw VaultError("integrity", "Corpo ou legenda inválidos para outbox.")
         }
-        return db.inTransaction { tx ->
-            val currentDseq = tx.queryOne("SELECT dseq FROM sync_state WHERE id = 1") { it.getLong(0) }
-                ?: throw VaultError("integrity", "Registro sync_state ausente.")
-            val nextDseq = currentDseq + 1L
-            if (expectedDseq != null && expectedDseq != nextDseq) {
-                throw VaultError("integrity", "Sequência local dseq divergente.")
-            }
-            tx.execute(
-                "UPDATE sync_state SET dseq = ?, last_local_op_id = ? WHERE id = 1",
-                listOf(nextDseq, opId),
-            )
-            try {
-                tx.execute(
-                    "INSERT INTO sync_outbox(dseq, op_id, body, caption, state, message_id, created_at_ns) " +
-                        "VALUES(?, ?, ?, ?, 'pending', NULL, ?)",
-                    listOf(nextDseq, opId, body, caption, createdAtNs),
-                )
-            } catch (exc: SqlConstraintException) {
-                throw VaultError("integrity", "Conflito ao inserir na outbox: ${exc.message}")
-            }
-            OutboxEntry(
-                dseq = nextDseq,
-                opId = opId,
-                body = body,
-                caption = caption,
-                state = "pending",
-                messageId = null,
-                createdAtNs = createdAtNs,
-            )
+        val currentDseq = tx.queryOne("SELECT dseq FROM sync_state WHERE id = 1") { it.getLong(0) }
+            ?: throw VaultError("integrity", "Registro sync_state ausente.")
+        val nextDseq = currentDseq + 1L
+        if (expectedDseq != null && expectedDseq != nextDseq) {
+            throw VaultError("integrity", "Sequência local dseq divergente.")
         }
+        tx.execute(
+            "UPDATE sync_state SET dseq = ?, last_local_op_id = ? WHERE id = 1",
+            listOf(nextDseq, opId),
+        )
+        try {
+            tx.execute(
+                "INSERT INTO sync_outbox(dseq, op_id, body, caption, state, message_id, created_at_ns) " +
+                    "VALUES(?, ?, ?, ?, 'pending', NULL, ?)",
+                listOf(nextDseq, opId, body, caption, createdAtNs),
+            )
+        } catch (exc: SqlConstraintException) {
+            throw VaultError("integrity", "Conflito ao inserir na outbox: ${exc.message}")
+        }
+        return OutboxEntry(
+            dseq = nextDseq,
+            opId = opId,
+            body = body,
+            caption = caption,
+            state = "pending",
+            messageId = null,
+            createdAtNs = createdAtNs,
+        )
     }
 
     fun outboxEntries(state: String? = null): List<OutboxEntry> = db.inTransaction { tx ->
@@ -971,6 +1004,20 @@ class CatalogStore(
         materializeProjection(tx, canonical, speculative)
         return speculative
     }
+
+    internal fun recordConfirmedEventsInTx(
+        tx: VaultSqlDatabase,
+        events: List<RawConfirmedEvent>,
+        canonical: FoldState,
+    ) = recordConfirmedEventsInternal(tx, events, canonical)
+
+    internal fun materializeProjectionInTx(
+        tx: VaultSqlDatabase,
+        canonical: FoldState,
+        speculative: FoldState,
+    ) = materializeProjection(tx, canonical, speculative)
+
+    internal fun outboxEntryFromCursor(c: SqlCursor): OutboxEntry = outboxFromCursor(c)
 
     private fun recordConfirmedEventsInternal(
         tx: VaultSqlDatabase,

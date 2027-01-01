@@ -73,6 +73,11 @@ def require_expired(db: sqlite3.Connection, now_ns: int, node_ids: tuple[str, ..
 
 
 def plan_retention(db: sqlite3.Connection, config: Config, now_ns: int) -> PurgePlan | None:
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if "sync_state" in tables:
+        row = db.execute("SELECT fence_message_id, mode FROM sync_state WHERE id=1").fetchone()
+        if row is not None and (row["fence_message_id"] is not None or row["mode"] == "multi"):
+            return None
     _, children, _, roots = _retention_tree(db, now_ns)
     if not roots:
         return None

@@ -120,9 +120,35 @@ class PurgeExecution:
         with self.catalog.transaction() as db:
             return self._status(db, self._job(db, job_id))
 
+    def _require_sync_v2_disabled(self) -> None:
+        """Trava D1/D4: bloqueia exclusão física e GC real enquanto sync v2 estiver ativo ou duvidoso."""
+        with self.catalog.transaction() as db:
+            tables = {
+                row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+            }
+            if "sync_state" not in tables:
+                return
+            row = db.execute("SELECT * FROM sync_state WHERE id=1").fetchone()
+            if row is not None and (
+                row["fence_message_id"] is not None
+                or row["mode"] == "multi"
+                or row["read_only_reason"] is not None
+            ):
+                raise VaultError(
+                    "purge_unsupported", "Exclusão física desabilitada com sync v2 ativo."
+                )
+            if (
+                "sync_quarantine" in tables
+                and db.execute("SELECT 1 FROM sync_quarantine LIMIT 1").fetchone()
+            ):
+                raise VaultError(
+                    "purge_unsupported", "Exclusão física bloqueada por itens em quarentena."
+                )
+
     def reserve_orphans(self, preview: OrphanPlan, *, confirm: bool) -> PurgeStatus:
         if confirm is not True:
             raise VaultError("confirmation_required", "Confirme a limpeza simulada de órfãos.")
+        self._require_sync_v2_disabled()
         self.orphan_transport()
         config = self.remote.config
         with self.catalog.transaction() as db:
@@ -190,6 +216,7 @@ class PurgeExecution:
             raise VaultError(
                 "confirmation_required", "A exclusão definitiva exige confirmação explícita."
             )
+        self._require_sync_v2_disabled()
         self._transport()
         if not preview.node_ids or preview.blockers:
             raise VaultError(
@@ -399,6 +426,7 @@ class PurgeExecution:
             )
 
     def run(self, job_id: int) -> PurgeStatus:
+        self._require_sync_v2_disabled()
         with self.catalog.transaction() as db:
             row = self._job(db, job_id)
             plan = json.loads(row["plan"])

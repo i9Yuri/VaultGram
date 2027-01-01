@@ -5,16 +5,17 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from vaultgram.poc.events import parse_caption
 
-from .contracts import DeviceStatus, OutboxEntry, SyncEvent, SyncMode, VaultError
+from .contracts import DeviceStatus, OutboxEntry, SyncCheckpoint, SyncEvent, SyncMode, VaultError
 from .sync_v2 import (
     INT64_BOUND,
     STATE_NODE_KEYS,
+    canonical_state_payload,
     collision_candidate_name,
     compute_state_hash,
     conflict_copy_name,
@@ -237,6 +238,12 @@ def genesis_from_db(db: sqlite3.Connection) -> FoldState:
         state.device_op_history[(row["device"], row["dseq"])] = row["last_op"]
         state.consumed_op_ids.add(row["last_op"])
 
+    for row in db.execute(
+        "SELECT op_id, device, dseq FROM sync_event WHERE status='applied' ORDER BY message_id"
+    ):
+        state.device_op_history[(row["device"], row["dseq"])] = row["op_id"]
+        state.consumed_op_ids.add(row["op_id"])
+
     for row in db.execute("SELECT * FROM sync_conflict ORDER BY id"):
         state.conflicts.append(
             {
@@ -249,6 +256,102 @@ def genesis_from_db(db: sqlite3.Connection) -> FoldState:
         )
 
     return state
+
+
+def fold_state_from_canonical_dict(
+    data: Mapping[str, Any], *, last_folded_message_id: int = 0
+) -> FoldState:
+    """Reconstrói um FoldState a partir de um dicionário canônico validado (§5.6)."""
+    normalized = canonical_state_payload(data)
+    state = FoldState(
+        nodes={node["id"]: copy.deepcopy(node) for node in normalized["nodes"]},
+        tombstones={
+            nid: {
+                "msg": tomb["msg"],
+                "parent": tomb["parent"],
+                "volumes": list(tomb["volumes"]),
+            }
+            for nid, tomb in normalized["tombstones"].items()
+        },
+        devices={dev_id: dict(dev) for dev_id, dev in normalized["devices"].items()},
+        writer=normalized["writer"],
+        mode=normalized["mode"],
+        conflicts=[dict(item) for item in normalized["conflicts"]],
+        last_folded_message_id=last_folded_message_id,
+    )
+    for dev_id, dev in state.devices.items():
+        state.device_op_history[(dev_id, dev["dseq"])] = dev["last_op"]
+        state.consumed_op_ids.add(dev["last_op"])
+    return state
+
+
+def fold_state_from_checkpoint(
+    ckpt: SyncCheckpoint, *, db: sqlite3.Connection | None = None
+) -> FoldState:
+    """Constrói FoldState base a partir de um checkpoint v2 validado (§9)."""
+    state = fold_state_from_canonical_dict(ckpt.state, last_folded_message_id=ckpt.upto)
+    if db is not None:
+        for row in db.execute("SELECT device, label FROM sync_device"):
+            state.device_labels[row["device"]] = row["label"]
+        for row in db.execute(
+            "SELECT op_id, device, dseq FROM sync_event "
+            "WHERE status='applied' AND message_id <= ? ORDER BY message_id",
+            (ckpt.upto,),
+        ):
+            state.device_op_history[(row["device"], row["dseq"])] = row["op_id"]
+            state.consumed_op_ids.add(row["op_id"])
+    return state
+
+
+def record_confirmed_events(
+    db: sqlite3.Connection,
+    events: Sequence[RawConfirmedEvent],
+    canonical: FoldState,
+) -> None:
+    """Persiste em sync_event os eventos processados com envelope válido."""
+    for ev in events:
+        disp = canonical.dispositions.get(ev.message_id)
+        if disp is None:
+            continue
+        _, body_text = _body_bytes_and_text(ev.body)
+        try:
+            parsed = decode_canonical_json(ev.body)
+        except VaultError:
+            continue
+        op_id = parsed.get("op_id")
+        device = parsed.get("device")
+        dseq = parsed.get("dseq")
+        dprev = parsed.get("dprev")
+        base = parsed.get("base")
+        at = parsed.get("at")
+        if not (
+            isinstance(op_id, str)
+            and isinstance(device, str)
+            and type(dseq) is int
+            and dseq >= 1
+            and isinstance(dprev, str)
+            and type(base) is int
+            and base >= 1
+            and type(at) is int
+        ):
+            continue
+        db.execute(
+            "INSERT OR REPLACE INTO sync_event("
+            "message_id, op_id, device, dseq, dprev, base, at, body, caption, status"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                ev.message_id,
+                op_id,
+                device,
+                dseq,
+                dprev,
+                base,
+                at,
+                body_text,
+                ev.caption,
+                disp.status,
+            ),
+        )
 
 
 def _body_bytes_and_text(body: bytes | str) -> tuple[bytes, str]:

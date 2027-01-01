@@ -135,6 +135,15 @@ def _publication_protection(db, config, nodes, blockers):
         digest = cap.get("h")
         if (
             isinstance(owner, str)
+            and cap.get("ns") == config.namespace
+            and cap.get("t") in ("ev", "ckpt")
+            and isinstance(digest, str)
+            and HEX.fullmatch(digest)
+        ):
+            blockers.add(PurgeBlocker("sync_v2_uncertain"))
+            continue
+        if (
+            isinstance(owner, str)
             and owner in nodes
             and nodes[owner]["kind"] == "file"
             and isinstance(digest, str)
@@ -267,6 +276,28 @@ def plan_purge(
             if node_id in selected:
                 blockers.add(PurgeBlocker("transfer_pending", node_id))
         volume_count, shared, candidates = _volume_plan(db, config, nodes, selected, blockers)
+
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if "sync_state" in tables:
+        sync_row = db.execute("SELECT * FROM sync_state WHERE id=1").fetchone()
+        if sync_row is not None and (
+            sync_row["fence_message_id"] is not None
+            or sync_row["mode"] == "multi"
+            or sync_row["read_only_reason"] is not None
+        ):
+            blockers.add(PurgeBlocker("sync_v2_purge_disabled"))
+        if (
+            "sync_quarantine" in tables
+            and db.execute("SELECT 1 FROM sync_quarantine LIMIT 1").fetchone()
+        ):
+            blockers.add(PurgeBlocker("sync_v2_purge_disabled"))
+        if (
+            "sync_device" in tables
+            and db.execute(
+                "SELECT 1 FROM sync_device WHERE status IN ('quarantined','forked') LIMIT 1"
+            ).fetchone()
+        ):
+            blockers.add(PurgeBlocker("sync_v2_purge_disabled"))
 
     return PurgePlan(
         chat_id=config.chat_id,

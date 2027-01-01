@@ -172,6 +172,22 @@ def _purge_claims(db, config, inventory, issues, *, exclude_job):
             issues.add(PurgeBlocker("invalid_purge_checkpoint"))
 
 
+def _valid_v2_caption_key(kind: str, key: object) -> bool:
+    if not isinstance(key, str):
+        return False
+    if kind == "ev":
+        return UUID.fullmatch(key) is not None
+    if kind == "ckpt":
+        parts = key.split("-", 1)
+        return (
+            len(parts) == 2
+            and parts[0].isdigit()
+            and int(parts[0]) > 0
+            and UUID.fullmatch(parts[1]) is not None
+        )
+    return False
+
+
 def _publications(db, config, nodes, issues):
     protected, uncertain = _publication_protection(db, config, nodes, issues)
     published = set()
@@ -181,19 +197,159 @@ def _publications(db, config, nodes, issues):
             cap = parse_caption(caption) or {}
             if valid_copy_caption(caption, cap, config.namespace):
                 continue
+            kind = cap.get("t")
             if (
                 cap.get("ns") != config.namespace
-                or cap.get("t") not in ("manifest", "ops", "snapshot", "storage")
+                or kind not in ("manifest", "ops", "snapshot", "storage", "ev", "ckpt")
                 or not HEX.fullmatch(cap["h"])
             ):
                 raise ValueError
-            if cap["t"] == "manifest":
+            if kind == "manifest":
                 if not UUID.fullmatch(cap["u"]):
                     raise ValueError
                 published.add(cap["u"])
+            elif kind in ("ev", "ckpt") and not _valid_v2_caption_key(kind, cap.get("u")):
+                raise ValueError
         except (KeyError, TypeError, ValueError, RecursionError):
             issues.add(PurgeBlocker("invalid_publication_reference"))
     return protected, uncertain, published
+
+
+def _claim_manifest_dict(manifest, owner, source, chat_id, inventory, issues):
+    if not isinstance(manifest, dict):
+        return
+    try:
+        validate_manifest(manifest, chat_id)
+    except (KeyError, TypeError, ValueError, VaultError, RecursionError):
+        issues.add(PurgeBlocker("invalid_manifest", owner))
+        return
+    for volume in manifest["volumes"]:
+        ref = MessageRef(chat_id, volume["msg"], volume["uid"])
+        inventory[ref.message_id].add(ref, volume["size"], volume["sha256"], owner, source)
+
+
+def _claim_v2_event_body(body, source, chat_id, inventory, issues):
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError, RecursionError):
+        return
+    if not isinstance(parsed, dict):
+        return
+    ops = parsed.get("ops")
+    if isinstance(ops, list):
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            if op.get("op") in {"put_file", "set_content"} and isinstance(op.get("manifest"), dict):
+                owner = (
+                    op.get("node")
+                    if isinstance(op.get("node"), str)
+                    else op["manifest"].get("id", "unknown")
+                )
+                _claim_manifest_dict(op["manifest"], owner, source, chat_id, inventory, issues)
+    nodes = parsed.get("nodes")
+    if isinstance(nodes, list):
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("kind") != "file":
+                continue
+            raw_manifest = node.get("manifest")
+            manifest = (
+                raw_manifest
+                if isinstance(raw_manifest, dict)
+                else (json.loads(raw_manifest) if isinstance(raw_manifest, str) else None)
+            )
+            owner = node.get("id") if isinstance(node.get("id"), str) else "unknown"
+            _claim_manifest_dict(manifest, owner, source, chat_id, inventory, issues)
+
+
+def _sync_v2_claims(db, config, inventory, protected, issues) -> bool:
+    """Protege referências compartilhadas v2 e aplica travas D1-D6 quando sync v2 estiver ativo."""
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if "sync_state" not in tables:
+        return False
+
+    sync_row = db.execute("SELECT * FROM sync_state WHERE id=1").fetchone()
+    v2_active = sync_row is not None and (
+        sync_row["fence_message_id"] is not None or sync_row["mode"] == "multi"
+    )
+    uncertain_v2 = sync_row is not None and sync_row["read_only_reason"] is not None
+
+    for table in (
+        "sync_outbox",
+        "sync_quarantine",
+        "sync_checkpoint",
+        "sync_event",
+        "sync_tombstone",
+    ):
+        if table in tables and db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None:
+            v2_active = True
+
+    if "sync_outbox" in tables:
+        for row in db.execute("SELECT body, state FROM sync_outbox"):
+            if row["state"] in ("in_flight", "uncertain"):
+                uncertain_v2 = True
+            _claim_v2_event_body(row["body"], "sync_outbox", config.chat_id, inventory, issues)
+
+    if "sync_quarantine" in tables:
+        for row in db.execute("SELECT body FROM sync_quarantine"):
+            uncertain_v2 = True
+            _claim_v2_event_body(row["body"], "sync_quarantine", config.chat_id, inventory, issues)
+
+    if "sync_event" in tables:
+        for row in db.execute("SELECT body FROM sync_event"):
+            _claim_v2_event_body(row["body"], "sync_event", config.chat_id, inventory, issues)
+
+    if "sync_checkpoint" in tables:
+        for row in db.execute("SELECT state_json FROM sync_checkpoint"):
+            try:
+                state = json.loads(row["state_json"])
+            except (TypeError, ValueError, RecursionError):
+                uncertain_v2 = True
+                continue
+            if not isinstance(state, dict):
+                uncertain_v2 = True
+                continue
+            nodes = state.get("nodes")
+            if isinstance(nodes, list):
+                for node in nodes:
+                    if not isinstance(node, dict) or node.get("kind") != "file":
+                        continue
+                    owner = node.get("id") if isinstance(node.get("id"), str) else "unknown"
+                    _claim_manifest_dict(
+                        node.get("manifest"),
+                        owner,
+                        "sync_checkpoint",
+                        config.chat_id,
+                        inventory,
+                        issues,
+                    )
+
+    if "sync_tombstone" in tables:
+        for row in db.execute("SELECT message_id, volumes FROM sync_tombstone"):
+            if type(row["message_id"]) is int and row["message_id"] > 0:
+                protected.add(row["message_id"])
+            try:
+                vols = json.loads(row["volumes"])
+                if isinstance(vols, list):
+                    for mid in vols:
+                        if type(mid) is int and mid > 0:
+                            protected.add(mid)
+            except (TypeError, ValueError, RecursionError):
+                uncertain_v2 = True
+
+    if (
+        "sync_device" in tables
+        and db.execute(
+            "SELECT 1 FROM sync_device WHERE status IN ('quarantined','forked') LIMIT 1"
+        ).fetchone()
+    ):
+        uncertain_v2 = True
+
+    if v2_active:
+        issues.add(PurgeBlocker("sync_v2_gc_disabled"))
+    if uncertain_v2:
+        issues.add(PurgeBlocker("sync_v2_uncertain"))
+    return v2_active
 
 
 def _checkpoint_proof(node, transfers, slots, observed):
@@ -263,8 +419,17 @@ def _classification(evidence, mid, cancelled, retryable, protected, uncertain, p
         return None
     if "catalog" in claims:
         return item("used", "catalog_manifest")
-    if claims & {"journal", "purge"} or evidence.owners & published:
-        return item("recoverable", "recovery_reference")
+    if (
+        claims
+        & {"journal", "purge", "sync_outbox", "sync_quarantine", "sync_checkpoint", "sync_event"}
+        or evidence.owners & published
+    ):
+        return item(
+            "recoverable",
+            "sync_v2_reference"
+            if claims & {"sync_outbox", "sync_quarantine", "sync_checkpoint", "sync_event"}
+            else "recovery_reference",
+        )
     if evidence.owners & uncertain:
         return item("uncertain", "publication_uncertain")
     if evidence.owners & retryable:
@@ -295,6 +460,7 @@ def plan_orphans(
     _journal_claims(db, config.chat_id, inventory, issues)
     _purge_claims(db, config, inventory, issues, exclude_job=exclude_job)
     protected, uncertain, published = _publications(db, config, nodes, issues)
+    _sync_v2_claims(db, config, inventory, protected, issues)
 
     transfers = defaultdict(list)
     for row in db.execute("SELECT * FROM transfer ORDER BY id"):
@@ -418,9 +584,24 @@ def require_no_remote_claim(remote: RemoteStore, volume: PurgeVolume) -> None:
                     raise VaultError("orphan_protected", "O documento pertence a uma importação.")
                 continue
             kind = cap["t"]
+            if kind in {"ev", "ckpt"}:
+                raise VaultError(
+                    "purge_unsupported", "Limpeza de órfãos desabilitada com sync v2 ativo."
+                )
             if kind not in {"manifest", "snapshot", "ops", "storage"}:
                 raise ValueError
-            payload = remote.read(doc, cap)
+            if kind == "ops":
+                try:
+                    payload = remote.read(doc, cap)
+                except VaultError as exc:
+                    if exc.code == "integrity":
+                        raise VaultError(
+                            "purge_unsupported",
+                            "Barreira ou metadado v2 impede limpeza de órfãos.",
+                        ) from exc
+                    raise
+            else:
+                payload = remote.read(doc, cap)
             if kind == "storage":
                 if payload.get("identity") != vars(identity):
                     raise VaultError("orphan_scope", "A identidade remota diverge do perfil.")

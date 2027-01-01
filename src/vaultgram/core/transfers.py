@@ -35,9 +35,9 @@ PRIORITY_NORMAL = 16
 PRIORITY_FAST = 24
 PRIORITY_MANUAL = 28
 TRANSFER_ROWS = (
-    "SELECT t.*,n.size,n.manifest,n.parent_id,n.name,n.mime,n.created_at,"
+    "SELECT t.*,n.id AS node_present,n.size,n.manifest,n.parent_id,n.name,n.mime,n.created_at,"
     "n.source_created_at,n.source_modified_at,n.sha256 AS node_sha256,n.integrity AS node_integrity "
-    "FROM transfer t JOIN node n ON n.id=t.node_id"
+    "FROM transfer t LEFT JOIN node n ON n.id=t.node_id"
 )
 
 
@@ -129,12 +129,20 @@ class Transfers:
                 == 1
             )
             rows = db.execute(
-                """SELECT t.*,n.size FROM transfer t JOIN node n ON n.id=t.node_id
+                """SELECT t.*,n.id AS node_present,n.size FROM transfer t
+                   LEFT JOIN node n ON n.id=t.node_id
                    WHERE t.state='running' OR
                          (t.state='failed' AND t.error='interrupt_unconfirmed')"""
             ).fetchall()
             for row in rows:
                 node_id = row["node_id"]
+                if row["node_present"] is None:
+                    db.execute(
+                        "UPDATE transfer SET state='paused',pause_reason='remote_removed',"
+                        "command=NULL,error='remote_removed',retry_at=0 WHERE id=?",
+                        (row["id"],),
+                    )
+                    continue
                 if legacy and self.config.environment == "test" and row["direction"] == "up":
                     # Bancos antigos gravavam o volume antes de distinguir preparação de publicação.
                     limit = row["volume_size"]
@@ -394,12 +402,21 @@ class Transfers:
     def _status(self, row) -> TransferStatus:
         done, average, current = row["bytes_done"], 0.0, 0.0
         state = row["state"]
+        removed = row["node_present"] is None or row["error"] == "remote_removed"
+        size = row["size"] if row["size"] is not None else row["bytes_done"]
+        name = row["name"] if row["name"] is not None else Path(row["path"]).name
         with self._progress_lock:
             active = self._live.get(row["id"])
             live_stage = self._stages.get(row["id"])
         seconds = row["active_seconds"]
         stage, stage_detail, determinate = state, "", False
-        if state == "queued":
+        if row["pause_reason"] == "remote_removed" or removed:
+            stage, stage_detail, determinate = (
+                "remote_removed",
+                "Item removido remotamente",
+                False,
+            )
+        elif state == "queued":
             stage_detail = "Aguardando na fila"
         elif state == "done":
             stage_detail, determinate = "Concluído", True
@@ -424,20 +441,20 @@ class Transfers:
                 stage_detail, determinate = "Em processamento", False
         if seconds:
             average = done / seconds
-        eta = max(0, row["size"] - done) / current if current and determinate else None
+        eta = max(0, size - done) / current if current and determinate else None
         return TransferStatus(
             row["id"],
             row["node_id"],
             "import" if row["telegram_import"] is not None else row["direction"],
             state,
             done,
-            row["size"],
+            size,
             current,
             average,
             eta,
             row["error"],
             row["retry_at"],
-            row["name"],
+            name,
             row["checkpoint"],
             self._volume_count(row),
             stage,
@@ -459,6 +476,8 @@ class Transfers:
             return int(state["kind"] == "document")
         if row["node_integrity"] in {"unknown", "recorded"}:
             return 1
+        if row["size"] is None:
+            return row["checkpoint"]
         return (row["size"] + row["volume_size"] - 1) // row["volume_size"]
 
     def status(self, tid: int) -> TransferStatus:
@@ -549,6 +568,30 @@ class Transfers:
         self._emit(tid)
         self._wake_queue()
 
+    def reconcile_remote_removed(self) -> list[int]:
+        """Pausa transferências ativas cujo nó foi removido remotamente sem apagar volume/transfer."""
+        affected: list[int] = []
+        with self.catalog.transaction() as db:
+            rows = db.execute(
+                "SELECT t.id FROM transfer t "
+                "WHERE t.state IN ('queued','running','paused','retry') "
+                "AND NOT EXISTS (SELECT 1 FROM node n WHERE n.id=t.node_id) "
+                "AND NOT (t.state='paused' AND t.pause_reason='remote_removed' "
+                "AND t.error='remote_removed')"
+            ).fetchall()
+            for row in rows:
+                db.execute(
+                    "UPDATE transfer SET state='paused',pause_reason='remote_removed',"
+                    "error='remote_removed',retry_at=0,command=NULL WHERE id=?",
+                    (row["id"],),
+                )
+                affected.append(row["id"])
+        for tid in affected:
+            self._emit(tid)
+        if affected:
+            self._wake_queue()
+        return affected
+
     def command(self, tid: int, action: str) -> None:
         cleanup = None
         with self.catalog.mutation() as db:
@@ -556,6 +599,10 @@ class Transfers:
             state = row["state"]
             if row["error"] == "interrupt_unconfirmed":
                 raise VaultError("invalid_state", "Reabra a sessão para concluir a interrupção.")
+            if action == "queued" and row["node_present"] is None:
+                raise VaultError(
+                    "remote_removed", "Objeto removido remotamente não pode ser retomado."
+                )
             if action == "queued" and state in ("paused", "retry", "failed"):
                 if row["command"] == "cancelled":
                     raise VaultError("invalid_state", "O cancelamento ainda está em reconciliação.")
@@ -596,7 +643,8 @@ class Transfers:
                 )
                 if command == "cancelled" and not pending:
                     if row["direction"] == "up":
-                        self._trash_cancelled_upload(db, row["node_id"])
+                        if row["node_present"] is not None:
+                            self._trash_cancelled_upload(db, row["node_id"])
                     else:
                         cleanup = row
             else:
@@ -737,6 +785,8 @@ class Transfers:
         """Ponto seguro entre volumes: verifica comando manual e preempção cooperativa."""
         with self.catalog.transaction() as db:
             running = self._select(db, tid)
+            if running["node_present"] is None:
+                raise VaultError("remote_removed", "Objeto removido remotamente.")
             if running["command"]:
                 raise VaultError(running["command"], "Transferência interrompida pelo usuário.")
             if self._should_preempt(db, running, time.time()):
@@ -768,6 +818,7 @@ class Transfers:
             raise VaultError("busy", "Fila em execução.")
         try:
             self._recover_workers()
+            self.reconcile_remote_removed()
             state = {"active_regular": self.config.concurrency, "fast_busy": False, "abort": False}
             with ThreadPoolExecutor(max_workers=self.config.concurrency + 1) as pool:
                 executions = [
@@ -911,6 +962,8 @@ class Transfers:
         tid = row["id"]
         error = None
         try:
+            if row["node_present"] is None:
+                raise VaultError("remote_removed", "Objeto removido remotamente.")
             if row["direction"] == "up":
                 self._reconcile_publications(row)
                 self._stop(tid)
@@ -938,6 +991,8 @@ class Transfers:
                 if preempted:
                     state, pause_reason = "paused", "auto"
                     db.execute("UPDATE transfer SET attempts=MAX(0,attempts-1) WHERE id=?", (tid,))
+                elif error.code == "remote_removed":
+                    state, pause_reason = "paused", "remote_removed"
                 elif pending:
                     state, delay = "retry", min(300, 2 ** min(row["attempts"], 8))
                     unconfirmed = True
@@ -1297,6 +1352,8 @@ class Transfers:
         )
         self._set_stage(tid, "updating_catalog", "Atualizando catálogo", False)
         with self.catalog.transaction() as db:
+            if db.execute("SELECT 1 FROM node WHERE id=?", (node_id,)).fetchone() is None:
+                raise VaultError("remote_removed", "Objeto removido remotamente.")
             self._finish(db, tid)
             db.execute(
                 "UPDATE transfer SET upload_manifest=NULL,upload_fingerprint=NULL,telegram_import=? WHERE id=?",
@@ -1537,6 +1594,8 @@ class Transfers:
 
     def _register_import_hash(self, row, digest: str) -> None:
         with self.catalog.transaction() as db:
+            if db.execute("SELECT 1 FROM node WHERE id=?", (row["node_id"],)).fetchone() is None:
+                raise VaultError("remote_removed", "Objeto removido remotamente.")
             current = self.catalog.require(db, row["node_id"])
             if current["sha256"] is not None and current["sha256"] != digest:
                 raise VaultError("integrity", "O SHA-256 diverge do primeiro registro.")
@@ -1561,6 +1620,8 @@ class Transfers:
         ):
             os.fsync(fd)
         with self.catalog.transaction() as db:
+            if db.execute("SELECT 1 FROM node WHERE id=?", (row["node_id"],)).fetchone() is None:
+                raise VaultError("remote_removed", "Objeto removido remotamente.")
             self._finish(db, row["id"])
             destination.verify_path(dest.parent, parent)
             destination.verify_child(parent, name, stage)

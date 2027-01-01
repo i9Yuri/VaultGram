@@ -14,7 +14,9 @@ from .contracts import (
     Change,
     Config,
     MessageRef,
+    OutboxEntry,
     QueueProgress,
+    SyncStateSummary,
     TelegramDocument,
     TelegramPage,
     TelegramSource,
@@ -61,7 +63,7 @@ class VaultService:
         self._service_lock = Lock()
         self._checked = False
         try:
-            self._remote = RemoteStore(self._catalog, transport, config)
+            self._remote = RemoteStore(self._catalog, transport, config, clock_ns=clock_ns)
             self._purge = PurgeExecution(self._catalog, self._remote, clock_ns)
             self._clock_ns = clock_ns
             self._transfers = Transfers(self._catalog, self._remote)
@@ -119,7 +121,7 @@ class VaultService:
 
     def prepare_retention(self) -> PurgeStatus | None:
         """Reserva um lote vencido ou recupera a reserva automática já existente."""
-        if not self.purge_available:
+        if self._remote.is_sync_v2_active() or not self.purge_available:
             return None
         with self._purge_operation():
             if (pending := self._purge.pending()) is not None:
@@ -283,24 +285,31 @@ class VaultService:
             with self._catalog.transaction() as db:
                 blocked = self._remote.blocked_until(db) > time.time()
             if not blocked:
-                self._remote.sync()
+                if self._remote.is_sync_v2_active():
+                    if self._remote.publish_outbox() > 0:
+                        self._remote.pull_v2()
+                        self._transfers.reconcile_remote_removed()
+                else:
+                    self._remote.sync()
             return result
 
     def _recover(self, *, max_sequence: int | None = None) -> int:
-        restored = self._remote.recover(max_sequence=max_sequence)
+        restored = self._remote.reconcile(max_sequence=max_sequence)
+        if self._remote.is_sync_v2_active():
+            self._transfers.reconcile_remote_removed()
         self._checked = True
         return restored
 
     def _ensure_reconciled(self) -> None:
-        if not self._checked:
-            with self._catalog.transaction() as db:
-                # Durante uma exclusão, concilie recibos sem importar referências de outro escritor.
-                limit = (
-                    db.execute("SELECT COALESCE(MAX(seq),0) FROM journal").fetchone()[0]
-                    if self._catalog.purge_pending(db)
-                    else None
-                )
-            self._recover(max_sequence=limit)
+        # Ponto A2: reconciliação repetível em cada chamada (não limitada a uma vez por sessão).
+        with self._catalog.transaction() as db:
+            # Durante uma exclusão, concilie recibos sem importar referências de outro escritor.
+            limit = (
+                db.execute("SELECT COALESCE(MAX(seq),0) FROM journal").fetchone()[0]
+                if self._catalog.purge_pending(db)
+                else None
+            )
+        self._recover(max_sequence=limit)
 
     def requires_initial_recovery(self) -> bool:
         """Detecta dados remotos em um banco novo sem aplicar revisões."""
@@ -316,7 +325,41 @@ class VaultService:
     def sync(self) -> int:
         with self._normal_remote_operation():
             self._ensure_reconciled()
+            if self._remote.is_sync_v2_active():
+                count = self._remote.publish_outbox()
+                if count > 0:
+                    self._remote.pull_v2()
+                    self._transfers.reconcile_remote_removed()
+                return count
             return self._remote.sync()
+
+    def migrate_to_sync_v2(self, *, label: str = "Desktop") -> SyncStateSummary:
+        with self._normal_remote_operation(recovering=True):
+            return self._remote.migrate_to_sync_v2(label=label)
+
+    def pull_sync_v2(self) -> int:
+        with self._normal_remote_operation(recovering=True):
+            count = self._remote.pull_v2()
+            self._transfers.reconcile_remote_removed()
+            self._checked = True
+            return count
+
+    def publish_outbox(self) -> int:
+        with self._normal_remote_operation():
+            return self._remote.publish_outbox()
+
+    def publish_checkpoint_v2(self) -> MessageRef:
+        with self._normal_remote_operation():
+            return self._remote.publish_checkpoint_v2()
+
+    def enqueue_sync_event(
+        self, ops: Sequence[dict[str, object]], *, at_ns: int | None = None
+    ) -> OutboxEntry:
+        with self._normal_remote_operation():
+            return self._remote.enqueue_sync_event(ops, at_ns=at_ns)
+
+    def sync_state(self) -> SyncStateSummary:
+        return self._catalog.sync_state()
 
     def snapshot(self) -> MessageRef:
         with self._normal_remote_operation():

@@ -1,8 +1,8 @@
 # PROJECT_CONTEXT: VaultGram
 
-## Protocolo de sincronização multidispositivo (31.1, 2027-01-01)
+## Sincronização multidispositivo v2 (31.1–31.3, 2027-01-01)
 
-Especificação em [docs/SYNC_PROTOCOL.md](docs/SYNC_PROTOCOL.md): log append-only ordenado pelo `message_id` do canal, eventos v2 com `op_id`, `device_id` e âncora causal, barreira de migração v1, invariantes I1–I20 e cenários S1–S26. Aguarda revisão antes da 31.2; o escritor único e a exclusão física desabilitada continuam valendo até o gate da 31.3.
+Etapa 31 concluída no núcleo/simulação ([docs/SYNC_PROTOCOL.md](docs/SYNC_PROTOCOL.md)): codec canônico, motor determinístico, transporte/outbox/checkpoints/travas D1–D7, suíte S1–S26 (`tests/test_sync_v2_concurrency.py`), fuzzing determinístico (1.000 agendas) e vetores canônicos Android (`tests/fixtures/sync_v2_golden_vectors.json`), com todas as invariantes I1–I20 verificadas. `mode='single'` permanece por padrão e a exclusão física segue desabilitada até a verificação de P1/P2 em conta real na Etapa 35. Próxima etapa: **32 — Núcleo Android**.
 
 ## Encerramento da Etapa 30 (CI e Releases)
 

@@ -816,11 +816,13 @@ class RemoteStore:
             }
 
         extra_quarantine: list[QuarantineRecord] = []
+        fence_changed = False
         if fences:
             primary_doc, primary_fence, _ = fences[0]
             fence_msg = primary_doc.ref.message_id
             fence_seq = primary_fence.seq
             fence_hash = primary_fence.genesis_hash
+            fence_changed = local_fence_msg is not None and local_fence_msg != fence_msg
             for extra_doc, _, extra_raw in fences[1:]:
                 extra_quarantine.append(
                     QuarantineRecord(
@@ -835,25 +837,32 @@ class RemoteStore:
                         recorded_at_ns=0,
                     )
                 )
-            if local_fence_msg is None:
-                self._recover_v1_up_to(fence_seq - 1, legacy_docs)
-                with self.catalog.transaction() as db:
-                    genesis = self._build_genesis_from_db(db)
-                    computed_hash = genesis.state_hash()
-                    if computed_hash != fence_hash:
-                        raise VaultError(
-                            "integrity", "Hash de gênese local diverge da barreira remota."
+            if local_fence_msg is None or fence_changed:
+                if local_fence_msg is None or local_genesis_hash != fence_hash:
+                    with self.catalog.transaction() as db:
+                        head_row = db.execute("SELECT MAX(seq) FROM journal").fetchone()
+                        local_max_seq = head_row[0] or 0
+                    if local_fence_msg is None or local_max_seq < fence_seq - 1:
+                        self._recover_v1_up_to(fence_seq - 1, legacy_docs)
+                    with self.catalog.transaction() as db:
+                        genesis = self._build_genesis_from_db(db)
+                        computed_hash = genesis.state_hash()
+                        if computed_hash != fence_hash:
+                            raise VaultError(
+                                "integrity", "Hash de gênese local diverge da barreira remota."
+                            )
+                        genesis_json = encode_canonical(genesis.to_canonical_dict())
+                        db.execute(
+                            "INSERT OR REPLACE INTO meta VALUES('sync_v2_genesis', ?)",
+                            (genesis_json,),
                         )
-                    genesis_json = encode_canonical(genesis.to_canonical_dict())
+                with self.catalog.transaction() as db:
                     db.execute(
                         "UPDATE sync_state SET "
                         "mode='single', writer_device=NULL, fence_message_id=?, fence_seq=?, "
                         "genesis_hash=?, watermark_message_id=MAX(watermark_message_id, ?), "
                         "last_folded_message_id=? WHERE id=1",
                         (fence_msg, fence_seq, fence_hash, fence_msg, fence_msg),
-                    )
-                    db.execute(
-                        "INSERT OR REPLACE INTO meta VALUES('sync_v2_genesis', ?)", (genesis_json,)
                     )
                 local_fence_msg = fence_msg
                 local_fence_seq = fence_seq
@@ -942,13 +951,16 @@ class RemoteStore:
             valid_ckpts.append((ckpt, doc.ref.message_id, encode_canonical(ckpt.state)))
         valid_ckpts.sort(key=lambda item: item[0].upto, reverse=True)
 
-        accepted_ckpt: tuple[SyncCheckpoint, int, str] | None = None
+        accepted_ckpt: (
+            tuple[SyncCheckpoint, int, str, FoldState | None, list[RawConfirmedEvent]] | None
+        ) = None
         for ckpt, ckpt_msg_id, ckpt_json in valid_ckpts:
-            # Se conseguimos validar localmente até ckpt.upto, conferimos o hash.
+            # Sempre verifica contra os eventos locais até ckpt.upto quando disponíveis (§9 / S18).
             events_up_to = [
                 ev for mid, ev in sorted(all_events.items()) if fence_msg < mid <= ckpt.upto
             ]
-            if prev_last_folded >= ckpt.upto and events_up_to:
+            check_fold: FoldState | None = None
+            if events_up_to:
                 check_fold = fold_events(
                     events_up_to,
                     namespace=self.config.namespace,
@@ -959,17 +971,25 @@ class RemoteStore:
                 if check_fold.state_hash() != ckpt.state_hash:
                     has_checkpoint_mismatch = True
                     continue
-            accepted_ckpt = (ckpt, ckpt_msg_id, ckpt_json)
+            accepted_ckpt = (ckpt, ckpt_msg_id, ckpt_json, check_fold, events_up_to)
             break
 
         # Seleciona base de dobra e eventos a aplicar
         if accepted_ckpt is not None:
-            ckpt, _, _ = accepted_ckpt
+            ckpt, _, _, check_fold, _ = accepted_ckpt
             with self.catalog.transaction() as db:
                 base_state = fold_state_from_checkpoint(ckpt, db=db)
+            if check_fold is not None:
+                base_state.consumed_op_ids.update(check_fold.consumed_op_ids)
+                base_state.device_op_history.update(check_fold.device_op_history)
+                base_state.device_labels.update(check_fold.device_labels)
+                base_state.quarantine.extend(check_fold.quarantine)
+                if base_state.read_only_reason is None:
+                    base_state.read_only_reason = check_fold.read_only_reason
             folded_input = [ev for mid, ev in sorted(all_events.items()) if mid > ckpt.upto]
         elif (
-            not late_arrival
+            not fence_changed
+            and not late_arrival
             and prev_last_folded > fence_msg
             and not has_pending_outbox
             and not has_quarantine_prev
@@ -1063,7 +1083,7 @@ class RemoteStore:
         canonical_json = encode_canonical(canonical.to_canonical_dict())
         with self.catalog.transaction() as db:
             if accepted_ckpt is not None:
-                ckpt, ckpt_msg_id, ckpt_json = accepted_ckpt
+                ckpt, ckpt_msg_id, ckpt_json, check_fold, events_up_to = accepted_ckpt
                 db.execute(
                     "INSERT OR REPLACE INTO sync_checkpoint("
                     "upto, op_id, device, fence, state_hash, state_json, remote_message_id"
@@ -1078,6 +1098,8 @@ class RemoteStore:
                         ckpt_msg_id,
                     ),
                 )
+                if check_fold is not None and events_up_to:
+                    record_confirmed_events(db, events_up_to, check_fold)
             record_confirmed_events(db, folded_input, canonical)
             for out_row in db.execute(
                 "SELECT dseq, op_id, caption FROM sync_outbox WHERE state != 'confirmed'"

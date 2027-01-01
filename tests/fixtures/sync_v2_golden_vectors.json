@@ -1,0 +1,220 @@
+{
+  "version": 1,
+  "canonical_json": {
+    "input": {
+      "z": 1,
+      "a": "Relatório\t\"ok\"\\\n\u0001",
+      "big_pos": 36028797018963975,
+      "big_neg": -4611686018427387907,
+      "flag_t": true,
+      "flag_f": false,
+      "empty": null,
+      "arr": [
+        1,
+        "😀",
+        {
+          "b": 2,
+          "a": 3
+        }
+      ]
+    },
+    "encoded": "{\"a\":\"Relatório\\t\\\"ok\\\"\\\\\\n\\u0001\",\"arr\":[1,\"😀\",{\"a\":3,\"b\":2}],\"big_neg\":-4611686018427387907,\"big_pos\":36028797018963975,\"empty\":null,\"flag_f\":false,\"flag_t\":true,\"z\":1}",
+    "sha256": "35784f583f5bf1120ac947dc325a53b99bf5a46c02c7c54d33f49a745893078d"
+  },
+  "name_keys": [
+    {
+      "input": "Café.pdf",
+      "expected": "café.pdf"
+    },
+    {
+      "input": "Café.pdf",
+      "expected": "café.pdf"
+    },
+    {
+      "input": "Straße.pdf",
+      "expected": "strasse.pdf"
+    },
+    {
+      "input": "STRASSE.pdf",
+      "expected": "strasse.pdf"
+    },
+    {
+      "input": "😀 Nota Final.TXT",
+      "expected": "😀 nota final.txt"
+    }
+  ],
+  "split_name": [
+    {
+      "input": "foto.tar.gz",
+      "expected": [
+        "foto.tar",
+        ".gz"
+      ]
+    },
+    {
+      "input": ".env",
+      "expected": [
+        ".env",
+        ""
+      ]
+    },
+    {
+      "input": "arquivo.xxxxxxxxxxxxxxxx",
+      "expected": [
+        "arquivo.xxxxxxxxxxxxxxxx",
+        ""
+      ]
+    },
+    {
+      "input": "Relatório.pdf",
+      "expected": [
+        "Relatório",
+        ".pdf"
+      ]
+    }
+  ],
+  "collision_names": [
+    {
+      "name": "Relatório.pdf",
+      "k": 2,
+      "expected": "Relatório (2).pdf"
+    },
+    {
+      "name": "Relatório.pdf",
+      "k": 10,
+      "expected": "Relatório (10).pdf"
+    },
+    {
+      "name": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀.pdf",
+      "k": 2,
+      "expected": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 (2).pdf"
+    }
+  ],
+  "conflict_copy_names": [
+    {
+      "name": "Relatório.pdf",
+      "device": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected": "Relatório (conflito 3b7a0c).pdf"
+    },
+    {
+      "name": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀.pdf",
+      "device": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "expected": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 (conflito 3b7a0c).pdf"
+    }
+  ],
+  "derived_ids": [
+    {
+      "tag": "collision",
+      "op_id": "9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "k": 0,
+      "expected": "645a335582287e1d5692b7f1b9b556e4"
+    },
+    {
+      "tag": "collision",
+      "op_id": "9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "k": 3,
+      "expected": "4d8f58cff04d171d68a56bc7d6dc186a"
+    },
+    {
+      "tag": "conflict",
+      "op_id": "9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "k": 0,
+      "expected": "0fce14af4ed523f13a89aa8f89f930c2"
+    },
+    {
+      "tag": "conflict",
+      "op_id": "77aa0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+      "k": 5,
+      "expected": "59a66e32c9cecaad9da0ef0663316864"
+    }
+  ],
+  "state_hash": {
+    "state": {
+      "conflicts": [
+        {
+          "msg": 25,
+          "index": 0,
+          "code": "name_conflict",
+          "node": "ab120c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+          "detail": "original=a;final=a (2)"
+        }
+      ],
+      "devices": {
+        "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d": {
+          "hello_msg": 11,
+          "dseq": 2,
+          "last_op": "77aa0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+          "ack_base": 20,
+          "status": "active"
+        }
+      },
+      "mode": "single",
+      "nodes": [
+        {
+          "id": "ab120c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+          "parent_id": null,
+          "kind": "file",
+          "name": "Relatório.pdf",
+          "size": 1024,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "application/pdf",
+          "favorite": false,
+          "trashed_at": null,
+          "created_at": 1767225600000000000,
+          "modified_at": 1767225600000000000,
+          "opened_at": null,
+          "source_created_at": null,
+          "source_modified_at": null,
+          "telegram_message_at": null,
+          "integrity": "known",
+          "manifest": {
+            "v": 1,
+            "type": "file",
+            "id": "ab120c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+            "size": 1024,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "volume_size": 2000000000,
+            "volumes": [
+              {
+                "i": 0,
+                "size": 1024,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "chat": -100123456,
+                "msg": 104857600,
+                "uid": "uid-vol-0"
+              }
+            ]
+          },
+          "rev": "9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d",
+          "content_rev": "9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d"
+        }
+      ],
+      "tombstones": {
+        "cd340c0e6f9d4a0f9d1e2c3b4a5f6e7d": {
+          "msg": 30,
+          "parent": null,
+          "volumes": [
+            104857601
+          ]
+        }
+      },
+      "writer": "3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d"
+    },
+    "expected_sha256": "39fa442874699a268924d4969e688ad4c8dc109095e96212861622ccadf05adb"
+  },
+  "captions": {
+    "event": {
+      "body": "{\"at\":1767225600000000000,\"base\":10,\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"dprev\":\"\",\"dseq\":1,\"ns\":\"desktop-v1\",\"op_id\":\"9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"ops\":[{\"label\":\"Notebook Windows\",\"op\":\"hello\"}],\"t\":\"ev\",\"v\":2}",
+      "caption": "VG1 {\"h\":\"2761321cfffac9417879ca691323e9f5d79119332c2e4959345e75378dc42168\",\"ns\":\"desktop-v1\",\"t\":\"ev\",\"u\":\"9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"v\":1}"
+    },
+    "checkpoint": {
+      "body": "{\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"fence\":10,\"ns\":\"desktop-v1\",\"op_id\":\"77aa0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"state\":{\"conflicts\":[{\"code\":\"name_conflict\",\"detail\":\"original=a;final=a (2)\",\"index\":0,\"msg\":25,\"node\":\"ab120c0e6f9d4a0f9d1e2c3b4a5f6e7d\"}],\"devices\":{\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\":{\"ack_base\":20,\"dseq\":2,\"hello_msg\":11,\"last_op\":\"77aa0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"status\":\"active\"}},\"mode\":\"single\",\"nodes\":[{\"content_rev\":\"9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"created_at\":1767225600000000000,\"favorite\":false,\"id\":\"ab120c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"integrity\":\"known\",\"kind\":\"file\",\"manifest\":{\"id\":\"ab120c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1024,\"type\":\"file\",\"v\":1,\"volume_size\":2000000000,\"volumes\":[{\"chat\":-100123456,\"i\":0,\"msg\":104857600,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1024,\"uid\":\"uid-vol-0\"}]},\"mime\":\"application/pdf\",\"modified_at\":1767225600000000000,\"name\":\"Relatório.pdf\",\"opened_at\":null,\"parent_id\":null,\"rev\":\"9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1024,\"source_created_at\":null,\"source_modified_at\":null,\"telegram_message_at\":null,\"trashed_at\":null}],\"tombstones\":{\"cd340c0e6f9d4a0f9d1e2c3b4a5f6e7d\":{\"msg\":30,\"parent\":null,\"volumes\":[104857601]}},\"writer\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\"},\"state_hash\":\"39fa442874699a268924d4969e688ad4c8dc109095e96212861622ccadf05adb\",\"t\":\"ckpt\",\"upto\":30,\"v\":2}",
+      "caption": "VG1 {\"h\":\"78d7d5f672d418f287c165a8b69eb7377bdc34457b098008349cc1ba459c43a4\",\"ns\":\"desktop-v1\",\"t\":\"ckpt\",\"u\":\"30-77aa0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"v\":1}"
+    },
+    "fence": {
+      "ns": "desktop-v1",
+      "body": "{\"device\":\"3b7a0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"genesis_hash\":\"39fa442874699a268924d4969e688ad4c8dc109095e96212861622ccadf05adb\",\"op\":\"sync_v2_fence\",\"prev\":\"9f1c0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"seq\":4,\"token\":\"77aa0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"v\":2}",
+      "caption": "VG1 {\"h\":\"f7656fcef73160bfb324605472b91af9a9e15880765216ba9c61d18e73367065\",\"ns\":\"desktop-v1\",\"t\":\"ops\",\"u\":\"4-77aa0c0e6f9d4a0f9d1e2c3b4a5f6e7d\",\"v\":1}"
+    }
+  }
+}

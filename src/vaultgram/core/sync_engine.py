@@ -898,7 +898,7 @@ def _apply_operation(
         if node is None:
             _add_conflict(state, msg_id, op_index, "target_removed", node_id, "restore")
             return
-        if node["trashed_at"] is None:
+        if node["trashed_at"] is None and state.active(node_id):
             return
         node["trashed_at"] = None
         if not state.valid_parent(node["parent_id"]):

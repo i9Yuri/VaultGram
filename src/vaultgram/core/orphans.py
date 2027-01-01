@@ -1,12 +1,15 @@
 """Inventário local de volumes, sem consulta ou mutação remota."""
 
+import hashlib
 import json
 import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
+from vaultgram.local import temporary_work
 from vaultgram.poc.events import build_caption, parse_caption
 
 from .contracts import MAX_VOLUME, Config, MessageRef, VaultError
@@ -628,3 +631,210 @@ def require_no_remote_claim(remote: RemoteStore, volume: PurgeVolume) -> None:
         raise VaultError(
             "integrity", "Os metadados remotos não permitem comprovar o descarte."
         ) from None
+
+
+def _manifest_contains_volume(manifest: object, volume_msg_id: int) -> bool:
+    if not isinstance(manifest, dict):
+        return False
+    volumes = manifest.get("volumes")
+    if not isinstance(volumes, list):
+        return False
+    return any(isinstance(v, dict) and v.get("msg") == volume_msg_id for v in volumes)
+
+
+def _body_references_volume(body: str, volume_msg_id: int) -> bool:
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError, RecursionError):
+        return True
+    if not isinstance(parsed, dict):
+        return False
+    ops = parsed.get("ops")
+    if isinstance(ops, list):
+        for op in ops:
+            if (
+                isinstance(op, dict)
+                and op.get("op") in {"put_file", "set_content"}
+                and _manifest_contains_volume(op.get("manifest"), volume_msg_id)
+            ):
+                return True
+    nodes = parsed.get("nodes")
+    if isinstance(nodes, list):
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            raw_manifest = node.get("manifest")
+            if isinstance(raw_manifest, str):
+                try:
+                    raw_manifest = json.loads(raw_manifest)
+                except (TypeError, ValueError, RecursionError):
+                    return True
+            if _manifest_contains_volume(raw_manifest, volume_msg_id):
+                return True
+    return False
+
+
+def evaluate_v2_gc_blockers(
+    db: sqlite3.Connection,
+    config: Config,
+    volume_msg_id: int,
+    *,
+    remote: RemoteStore | None = None,
+) -> tuple[str, ...]:
+    """Avalia todas as travas D1 e D3(1)-(6) para exclusão física de um volume no sync v2."""
+    _require_storage_identity(db, config)
+    blockers: set[str] = set()
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    sync_row = (
+        db.execute("SELECT * FROM sync_state WHERE id=1").fetchone()
+        if "sync_state" in tables
+        else None
+    )
+    if sync_row is None:
+        return ()
+
+    if sync_row["fence_message_id"] is not None or sync_row["mode"] == "multi":
+        blockers.add("d1_physical_purge_disabled")
+
+    max_tombstone_msg = 0
+    if "sync_tombstone" in tables:
+        for row in db.execute("SELECT message_id, volumes FROM sync_tombstone"):
+            try:
+                vols = json.loads(row["volumes"])
+            except (TypeError, ValueError, RecursionError):
+                blockers.add("d3_unclean_state")
+                continue
+            if (
+                isinstance(vols, list)
+                and volume_msg_id in vols
+                and type(row["message_id"]) is int
+                and row["message_id"] > max_tombstone_msg
+            ):
+                max_tombstone_msg = row["message_id"]
+    if max_tombstone_msg == 0:
+        blockers.add("d3_no_confirmed_tombstone")
+
+    stable_horizon = sync_row["stable_horizon_message_id"] or 0
+    if stable_horizon <= 0 or stable_horizon < max_tombstone_msg:
+        blockers.add("d3_unstable_horizon")
+
+    if "sync_device" in tables:
+        active_devs = db.execute(
+            "SELECT ack_base, status FROM sync_device WHERE status != 'retired'"
+        ).fetchall()
+        if (not active_devs and max_tombstone_msg > 0) or any(
+            (dev["ack_base"] or 0) < max_tombstone_msg for dev in active_devs
+        ):
+            blockers.add("d3_missing_device_ack")
+        if any(dev["status"] in ("quarantined", "forked") for dev in active_devs):
+            blockers.add("d3_unclean_state")
+    elif max_tombstone_msg > 0:
+        blockers.add("d3_missing_device_ack")
+
+    if sync_row["read_only_reason"] is not None:
+        blockers.add("d3_unclean_state")
+    if (
+        "sync_quarantine" in tables
+        and db.execute("SELECT 1 FROM sync_quarantine LIMIT 1").fetchone() is not None
+    ):
+        blockers.add("d3_unclean_state")
+
+    # D3(4): referências locais em nós (vivos ou na lixeira), outbox, quarentena e checkpoints.
+    referenced = False
+    for (manifest_raw,) in db.execute("SELECT manifest FROM node WHERE manifest IS NOT NULL"):
+        try:
+            manifest = json.loads(manifest_raw)
+        except (TypeError, ValueError, RecursionError):
+            referenced = True
+            break
+        if _manifest_contains_volume(manifest, volume_msg_id):
+            referenced = True
+            break
+    if not referenced and "sync_outbox" in tables:
+        for (body,) in db.execute("SELECT body FROM sync_outbox WHERE state != 'confirmed'"):
+            if _body_references_volume(body, volume_msg_id):
+                referenced = True
+                break
+    if not referenced and "sync_quarantine" in tables:
+        for (body,) in db.execute("SELECT body FROM sync_quarantine"):
+            if _body_references_volume(body, volume_msg_id):
+                referenced = True
+                break
+    if not referenced and "sync_checkpoint" in tables:
+        for (state_json,) in db.execute("SELECT state_json FROM sync_checkpoint"):
+            if _body_references_volume(state_json, volume_msg_id):
+                referenced = True
+                break
+
+    # D3(6): transferência local ativa que referencie volume_msg_id via volume ou manifesto.
+    active_placeholders = ",".join("?" for _ in ACTIVE)
+    for row in db.execute(
+        f"SELECT t.node_id, n.manifest FROM transfer t "
+        f"LEFT JOIN node n ON n.id = t.node_id WHERE t.state IN ({active_placeholders})",
+        ACTIVE,
+    ):
+        if row["manifest"] is not None:
+            try:
+                if _manifest_contains_volume(json.loads(row["manifest"]), volume_msg_id):
+                    blockers.add("d3_active_transfer")
+                    break
+            except (TypeError, ValueError, RecursionError):
+                blockers.add("d3_active_transfer")
+                break
+        for (ref_raw,) in db.execute(
+            "SELECT ref FROM volume WHERE node_id=? AND ref IS NOT NULL", (row["node_id"],)
+        ):
+            try:
+                if _stored_ref(ref_raw, config.chat_id).message_id == volume_msg_id:
+                    blockers.add("d3_active_transfer")
+                    break
+            except (TypeError, ValueError, RecursionError):
+                blockers.add("d3_active_transfer")
+                break
+        if "d3_active_transfer" in blockers:
+            break
+
+    # D3(4) e D3(5): verificação remota opcional quando RemoteStore é fornecido.
+    # Usa a conexão `db` já aberta sem reentrar em `remote.call()` (evita transação aninhada).
+    if remote is not None:
+        fence_msg = sync_row["fence_message_id"] or 0
+        for doc in list(remote.transport.documents()):
+            cap = parse_caption(doc.caption)
+            if not cap:
+                continue
+            ns = cap.get("ns")
+            if isinstance(ns, str) and ns != config.namespace:
+                blockers.add("d3_other_namespace")
+                continue
+            kind = cap.get("t")
+            if kind == "manifest":
+                try:
+                    remote.check(doc, doc.caption, doc.size)
+                    with temporary_work(prefix="vaultgram-gc-") as work:
+                        path = Path(work) / "manifest.json"
+                        remote.transport.download(doc.ref, doc.caption, path, lambda _d, _t: None)
+                        data = path.read_bytes()
+                    if len(data) != doc.size or hashlib.sha256(data).hexdigest() != cap.get("h"):
+                        referenced = True
+                        continue
+                    manifest = json.loads(data)
+                except (VaultError, OSError, ValueError, RecursionError):
+                    referenced = True
+                    continue
+                if _manifest_contains_volume(manifest, volume_msg_id):
+                    referenced = True
+            elif kind in ("ops", "snapshot") and doc.ref.message_id > fence_msg:
+                try:
+                    with temporary_work(prefix="vaultgram-gc-") as work:
+                        path = Path(work) / "meta.json"
+                        remote.transport.download(doc.ref, doc.caption, path, lambda _d, _t: None)
+                        raw_body = path.read_bytes().decode("utf-8", errors="replace")
+                except (VaultError, OSError):
+                    referenced = True
+                    continue
+                if _body_references_volume(raw_body, volume_msg_id):
+                    referenced = True
+
+    if referenced:
+        blockers.add("d3_volume_referenced")
+    return tuple(sorted(blockers))

@@ -1351,9 +1351,15 @@ class Transfers:
             ),
         )
         self._set_stage(tid, "updating_catalog", "Atualizando catálogo", False)
+        v2_enqueued = False
         with self.catalog.transaction() as db:
             if db.execute("SELECT 1 FROM node WHERE id=?", (node_id,)).fetchone() is None:
                 raise VaultError("remote_removed", "Objeto removido remotamente.")
+            node_row = db.execute(
+                "SELECT parent_id,name,mime FROM node WHERE id=?", (node_id,)
+            ).fetchone()
+            sync_row = db.execute("SELECT fence_message_id FROM sync_state WHERE id=1").fetchone()
+            v2_active = sync_row is not None and sync_row["fence_message_id"] is not None
             self._finish(db, tid)
             db.execute(
                 "UPDATE transfer SET upload_manifest=NULL,upload_fingerprint=NULL,telegram_import=? WHERE id=?",
@@ -1364,19 +1370,40 @@ class Transfers:
                     tid,
                 ),
             )
+            integrity = (
+                ("unknown" if manifest["sha256"] is None else "known")
+                if row["telegram_import"]
+                else ("known" if v2_active else None)
+            )
             db.execute(
                 "UPDATE node SET state='ready',sha256=?,manifest=?,modified_at=?,integrity=? WHERE id=?",
                 (
                     manifest["sha256"],
                     encode(manifest),
                     time.time_ns(),
-                    ("unknown" if manifest["sha256"] is None else "known")
-                    if row["telegram_import"]
-                    else None,
+                    integrity,
                     node_id,
                 ),
             )
-            self.catalog.record(db, "import" if row["telegram_import"] else "upload", [node_id])
+            if v2_active:
+                self.remote._enqueue_event_tx(
+                    db,
+                    [
+                        {
+                            "op": "put_file",
+                            "node": node_id,
+                            "parent": node_row["parent_id"],
+                            "name": node_row["name"],
+                            "mime": node_row["mime"],
+                            "manifest": manifest,
+                            "integrity": "unknown" if manifest["sha256"] is None else "known",
+                            "telegram_message_at": manifest.get("telegram_date"),
+                        }
+                    ],
+                )
+                v2_enqueued = True
+            else:
+                self.catalog.record(db, "import" if row["telegram_import"] else "upload", [node_id])
             if row["telegram_import"]:
                 db.executemany(
                     "DELETE FROM meta WHERE key=?",
@@ -1385,6 +1412,8 @@ class Transfers:
                         for index in range(len(manifest["volumes"]))
                     ),
                 )
+        if v2_enqueued:
+            self.remote._reproject_local()
 
     def _partial(self, row) -> Path:
         dest = Path(row["path"])

@@ -12,6 +12,7 @@ dependencies {
 
     testImplementation(platform("org.junit:junit-bom:5.12.2"))
     testImplementation("org.junit.jupiter:junit-jupiter")
+    testImplementation("org.xerial:sqlite-jdbc:3.49.1.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

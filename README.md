@@ -47,9 +47,9 @@ Detalhes adicionais estão documentados em `docs/ARCHITECTURE.md`, `docs/CORE_AP
 - **Isolamento de credenciais:** `api_id`, `api_hash`, chave do banco TDLib (`0600`) e arquivos de sessão permanecem fora do repositório em `~/.config/vaultgram` e `~/.local/share/vaultgram` no Linux. O Windows usa `%LOCALAPPDATA%/VaultGram`, DACL privada e DPAPI para credenciais e chave.
 - **Criptografia local:** o banco de sessão da TDLib é cifrado com chave aleatória de 32 bytes.
 
-## Suspensão do desenvolvimento
+## Estado da distribuição (Etapa 30 concluída)
 
-Checkpoint de suspensão em 17/12/2026. O [run de distribuição](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) tinha Linux aprovado (403 testes, cinco casos exclusivos do Windows pulados), Windows em execução e nenhuma pre-release publicada na consulta. A publicação automática depende dos dois jobs aprovados. Consulte [RESUME.md](docs/RESUME.md).
+O [run de distribuição 50078855929](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) (commit `db17110`) foi **aprovado em Linux e Windows**. A pre-release [`v0.0.1`](https://github.com/i9Yuri/VaultGram/releases/tag/v0.0.1) foi publicada em `2026-12-17T15:19:55Z` com `VaultGram-0.0.1-linux-x86_64.AppImage`, `VaultGram-0.0.1-linux-x86_64.AppImage.sha256`, `VaultGram-0.0.1-windows-x64-setup.exe` e `VaultGram-0.0.1-windows-x64-setup.exe.sha256`. A validação manual com conta real continua pendente e a exclusão física segue desabilitada. Próxima etapa: **31.1 — Protocolo e invariantes de sincronização multidispositivo**. Consulte [RESUME.md](docs/RESUME.md).
 
 ## Downloads
 

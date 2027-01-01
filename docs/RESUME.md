@@ -1,6 +1,6 @@
 # Retomada do VaultGram
 
-Desenvolvimento suspenso em 17/12/2026. O ponto de retomada é o commit que introduz este arquivo. Sua base técnica é `db1711020ab3229f01b5639f9869bed4161fd378`, no `main` de [i9Yuri/VaultGram](https://github.com/i9Yuri/VaultGram), descendente do checkpoint `80f97b9`. O [contexto histórico](../PROJECT_CONTEXT.md) mantém as decisões e evidências anteriores.
+Desenvolvimento retomado com o encerramento documental da Etapa 30. A base técnica validada no CI é `db1711020ab3229f01b5639f9869bed4161fd378`, no `main` de [i9Yuri/VaultGram](https://github.com/i9Yuri/VaultGram), descendente do checkpoint `80f97b9`. O [contexto histórico](../PROJECT_CONTEXT.md) mantém as decisões e evidências anteriores.
 
 ## Contexto e arquitetura
 
@@ -20,19 +20,26 @@ Desenvolvimento suspenso em 17/12/2026. O ponto de retomada é o commit que intr
 
 Na consulta única do [run 50078855929](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929), o Linux havia aprovado 403 testes e pulado os cinco exclusivos do Windows. O [artefato Linux](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929/artifacts/17131140176) passou no SHA-256, TDLib, FTS5, transporte simulado, Qt offscreen/X11 e renderização do assistente. No Prompt 28, o AppImage também foi validado por extração em Nobara/KDE Wayland e Ubuntu 22.04 limpo. GNOME e montagem FUSE seguem sem evidência.
 
-O job Windows corrigido ainda estava em execução. Um run anterior compilou a TDLib, e o seguinte encontrou falhas nos testes nativos de hard link, DACL e UTF-8. As correções estão no `main`. O resultado dos cinco testes após essas correções, do instalador e seu ciclo de instalação, atualização e desinstalação permanecia pendente. Nenhuma pre-release estava publicada na consulta. O run já iniciado pode publicar automaticamente se ambos os jobs passarem. O instalador Windows é sem assinatura Authenticode. Fluxos de produção do Telegram ainda exigem validação operacional controlada.
+O [run 50078855929](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) (commit `db17110`) foi **aprovado em Linux e Windows** (`AppImage Linux x86_64`, `Instalador Windows x64` e `Publicar no GitHub Releases`). A pre-release [`v0.0.1`](https://github.com/i9Yuri/VaultGram/releases/tag/v0.0.1) foi publicada em `2026-12-17T15:19:55Z` com os assets:
+
+- `VaultGram-0.0.1-linux-x86_64.AppImage`
+- `VaultGram-0.0.1-linux-x86_64.AppImage.sha256`
+- `VaultGram-0.0.1-windows-x64-setup.exe`
+- `VaultGram-0.0.1-windows-x64-setup.exe.sha256`
+
+A Etapa 30 está **concluída**. O instalador Windows é sem assinatura Authenticode. A validação manual com conta real do Telegram continua pendente e a exclusão física segue desabilitada.
 
 ## Como retomar
 
 1. Clone o repositório GitHub em uma pasta separada do monorepo e leia este documento, o contexto e o [guia desktop](DESKTOP.md).
-2. Confira primeiro o run acima e [Releases](https://github.com/i9Yuri/VaultGram/releases). Se o Prompt 30 ainda estiver pendente, examine o primeiro erro confirmado e valide apenas a correção necessária antes de publicar. Preserve as tags existentes.
+2. Inicie a próxima etapa: **31.1 — Protocolo e invariantes de sincronização multidispositivo**. Preserve as tags existentes.
 3. Para desenvolvimento, use Python 3.14 com `uv venv --python 3.14 .venv` e `uv pip install -e . pytest ruff`. Os scripts de distribuição ficam em `scripts/` e o workflow em `.github/workflows/distribution.yml`.
 4. Mantenha os testes com perfis temporários e transporte simulado. Preserve a política de acesso por canal, a licença e a separação dos dados pessoais.
 
 ## Roadmap restante
 
-- **30** Finalizar CI e Releases, se pendente.
-- **31** Sincronização multidispositivo.
+- **30** ~~Finalizar CI e Releases~~ (concluída com `v0.0.1`).
+- **31** Sincronização multidispositivo (próximo passo: **31.1 — Protocolo e invariantes de sincronização multidispositivo**).
 - **32** Núcleo Android.
 - **33** Interface Android Navy.
 - **34** Compilação e assinatura do APK.

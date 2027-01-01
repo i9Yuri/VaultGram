@@ -1,8 +1,8 @@
 # PROJECT_CONTEXT: VaultGram
 
-## Suspensão do desenvolvimento
+## Encerramento da Etapa 30 (CI e Releases)
 
-Checkpoint de suspensão em 17/12/2026. O [run de distribuição](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) tinha Linux aprovado (403 testes, cinco casos exclusivos do Windows pulados), Windows em execução e nenhuma pre-release publicada na consulta. A publicação automática depende dos dois jobs aprovados. Consulte [RESUME.md](docs/RESUME.md).
+O [run de distribuição 50078855929](https://github.com/i9Yuri/VaultGram/actions/runs/50078855929) (commit `db17110`) foi **aprovado em Linux e Windows**, e a pre-release [`v0.0.1`](https://github.com/i9Yuri/VaultGram/releases/tag/v0.0.1) foi publicada em `2026-12-17T15:19:55Z` com os assets `VaultGram-0.0.1-linux-x86_64.AppImage`, `VaultGram-0.0.1-linux-x86_64.AppImage.sha256`, `VaultGram-0.0.1-windows-x64-setup.exe` e `VaultGram-0.0.1-windows-x64-setup.exe.sha256`. A Etapa 30 está **concluída**; o próximo passo é **31.1 — Protocolo e invariantes de sincronização multidispositivo**. A validação manual com conta real continua pendente e a exclusão física segue desabilitada. Consulte [RESUME.md](docs/RESUME.md).
 
 ## Visão geral
 App desktop pessoal (Nobara/KDE, uso local e privado, não comercial) que usa a conta Telegram do dono como backend de armazenamento, estilo Drive. Stack: Python 3.14, PySide6, TDLib 1.8.72 oficial carregada via `ctypes`, SQLite, pytest, ruff.

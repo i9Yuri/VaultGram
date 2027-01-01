@@ -1,5 +1,9 @@
 # PROJECT_CONTEXT: VaultGram
 
+## Etapa 32 concluída — Núcleo, transporte e plataforma Android (32.4b, 2027-01-01)
+
+Etapa **32 concluída** (`android/:core`, `:transport` e `:platform`): AGP `8.9.2`, Gradle `8.14.9`, Kotlin `2.1.21`, `compileSdk = 35` / `minSdk = 26`, `androidx.work:work-runtime-ktx:2.10.0` e `androidx.core:core-ktx:1.15.0`. `:platform` implementa `AndroidVaultSqlDatabase` (WAL, `foreign_keys=ON`, `splitSqlStatements` A4 e verificação FTS5 `unicode61`), `AndroidKeystoreSecretStore` (`AES/GCM/NoPadding`, `VGS1`, `noBackupFilesDir`, sem prompt biométrico), `AndroidSafStreamProvider` (streaming 1 MiB, permissão persistida), `AndroidBackgroundTransferScheduler`/`TransferWorker` (`FOREGROUND_SERVICE_TYPE_DATA_SYNC`, canais e `POST_NOTIFICATIONS`), `JniTdJsonClient` + `vaultgram_tdjni.cpp` (TDLib 1.8.72 `arm64-v8a` commit `13dc0eb`, compilação C++ reservada à Etapa 34), `ProfileBootstrap` e manifesto/regras anti-clonagem (`allowBackup=false`, A13). 68 testes verdes (`:core` 42, `:transport` 12, `:platform` 14), mantendo `mode='single'` padrão e exclusão física desabilitada. Próximo passo: **Etapa 33 — Interface Android Navy (Jetpack Compose)**.
+
 ## Núcleo Android `:core` completo (32.3, 2027-01-01)
 
 Etapa **32.3 concluída** (`android/:core` completo em Kotlin/JVM): SQLite v13 FTS5, streaming 1 MiB, transporte/Sync v2, travas D1–D7, fila inteligente (`TransferService` com `remote_removed` e `put_file` atômico), importação server-side (`TelegramImportService`) e fachada `VaultCoreService`, mantendo `mode='single'` padrão e exclusão física desabilitada. Próximo passo: **32.4 — Camada de plataforma Android (`:platform`/`:transport`)**.
